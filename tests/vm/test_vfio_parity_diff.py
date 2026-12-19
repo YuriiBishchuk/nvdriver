@@ -1264,11 +1264,13 @@ class VfioParityDiffTests(unittest.TestCase):
         for good_sha in ("c" * 64, ("0123456789abcdef" * 4)):
             rep = {**good, "config": {**_CFG, "kernel_sha256": good_sha}}
             self.assertEqual(vdiff.config_problems(rep, rep), [], good_sha)
-        # absent / empty stays REQUIRED_CONFIG's problem, reported once, not as a malformed digest
-        for bad in (None, ""):
+        # what REQUIRED_CONFIG already calls missing or unknown - absent, empty, an empty container, a container
+        # holding a None - stays its problem, reported once per arm and never again as a malformed digest
+        for bad in (None, "", [], {}, [None], {"a": None}):
             rep = {**good, "config": {**_CFG, "kernel_sha256": bad}}
             probs = [p for p in vdiff.config_problems(rep, rep) if "kernel_sha256" in p["field"]]
-            self.assertEqual([p["field"] for p in probs], ["config.kernel_sha256.stock", "config.kernel_sha256.rust"])
+            self.assertEqual([p["field"] for p in probs], ["config.kernel_sha256.stock", "config.kernel_sha256.rust"], bad)
+            self.assertEqual(len(probs), 2, bad)  # one per arm, not two per arm
             self.assertTrue(all("unknown" in p["problem"] for p in probs), probs)
 
     def test_arms_that_differ_in_pass_audio_are_not_the_same_experiment(self) -> None:

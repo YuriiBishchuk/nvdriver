@@ -514,12 +514,11 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             v = cfg.get(k)
             if v in (None, "", {}, []) or _has_unknown(v):
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+            elif k == "kernel_sha256" and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)):  # a digest, not a name
+                out.append({"field": f"config.kernel_sha256.{arm}", "problem": "not a sha256 hex digest"})
         for k in OPTION_CONFIG:  # "neither arm said" is not "the two arms agreed", and a missing home_mount would
             if k not in cfg:     # also hide an unhashed host input from the --home-mount/--extra-blk refusal below
                 out.append({"field": f"config.{k}.{arm}", "problem": "the report does not record this option"})
-        sha = cfg.get("kernel_sha256")  # presence is REQUIRED_CONFIG's above: "unknown" is known, so it must be a digest
-        if sha not in (None, "") and not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
-            out.append({"field": f"config.kernel_sha256.{arm}", "problem": "not a sha256 hex digest"})
         if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
             out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
         rom, rom_hash = cfg.get("romfile"), cfg.get("romfile_sha256")
