@@ -1101,6 +1101,199 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
 
+class AcpiRomTests(unittest.TestCase):
+    """--acpi-rom: the guest ACPI name, the fw_cfg record layout, the generated table, the image checks."""
+
+    @staticmethod
+    def _plan(*devices: str) -> list:
+        return ["qemu", "-machine", "q35,accel=kvm", *(x for d in devices for x in ("-device", d))]
+
+    # ---- the ACPI path is derived from the device plan, so no laptop's topology is baked in
+    def test_the_path_names_the_port_slot_and_the_mirrored_function(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1",
+                         "vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_the_path_moves_with_the_slot_instead_of_assuming_one(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp2,slot=4,chassis=4", "vfio-pci,host=0000:01:00.0,bus=rp2")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S20_.S00_")
+
+    def test_the_path_uses_a_pinned_address_and_a_second_function(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,bus=pcie.0,addr=1c.0",
+                         "vfio-pci,host=0000:01:00.1,bus=rp0,addr=0x00.1")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.1"), "\\_SB_.PCI0.SE0_.S01_")
+
+    def test_the_path_of_a_device_on_the_root_bus_stops_at_pci0(self) -> None:
+        cmd = self._plan("vfio-pci,host=0000:01:00.0,bus=pcie.0,addr=0x1.0")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S08_")
+
+    def test_a_plan_that_does_not_fix_a_bridge_address_is_refused(self) -> None:
+        # guessing a bridge address would name a node that may not exist; the runner refuses instead
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1", "x3130-upstream,id=sw_up,bus=rp0",
+                         "xio3130-downstream,id=sw_dn0,bus=sw_up,slot=1,chassis=2",
+                         "vfio-pci,host=0000:01:00.0,bus=sw_dn0")
+        with self.assertRaisesRegex(ValueError, "neither addr= nor slot="):
+            vfio.guest_acpi_path(cmd, "0000:01:00.0")
+
+    def test_an_unknown_device_or_bus_is_refused(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1", "vfio-pci,host=0000:01:00.0,bus=rp0")
+        with self.assertRaisesRegex(ValueError, "no -device with host="):
+            vfio.guest_acpi_path(cmd, "0000:03:00.0")
+        with self.assertRaisesRegex(ValueError, "not the id of any -device"):
+            vfio.guest_acpi_path(self._plan("vfio-pci,host=0000:01:00.0,bus=ghost"), "0000:01:00.0")
+
+    def test_a_bus_that_sits_behind_itself_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "behind itself"):
+            vfio.guest_acpi_path(self._plan("pcie-root-port,id=rp0,bus=rp0,slot=1",
+                                            "vfio-pci,host=0000:01:00.0,bus=rp0"), "0000:01:00.0")
+
+    def test_qemu_option_splitting_keeps_an_escaped_comma_in_a_value(self) -> None:
+        # build_vfio_device_arg doubles a comma inside a path; a naive split would invent an option
+        self.assertEqual(vfio._qemu_opts("vfio-pci,host=0000:01:00.0,romfile=/a,,b/c"),
+                         {"host": "0000:01:00.0", "romfile": "/a,b/c"})
+
+    def test_devfn_comes_from_addr_then_slot_then_the_fallback(self) -> None:
+        self.assertEqual(vfio._qemu_devfn({"addr": "0x00.1"}), 0x01)
+        self.assertEqual(vfio._qemu_devfn({"slot": "4"}), 0x20)
+        self.assertEqual(vfio._qemu_devfn({"slot": "4", "addr": "0x01.0"}), 0x08)  # addr wins
+        self.assertEqual(vfio._qemu_devfn({}, fallback=0x08), 0x08)
+        for opts in ({"addr": "zz"}, {"addr": "0x20.0"}, {"slot": "x"}):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                vfio._qemu_devfn(opts)
+
+    # ---- struct fw_cfg_file: the record the walk steps over, and the stride error it must not make
+    def test_the_record_layout_is_the_kernel_struct(self) -> None:
+        import struct
+        record = struct.pack(">IH", 169472, 0x1234) + b"\x00\x00" + b"opt/nvdriver/vbios".ljust(56, b"\x00")
+        self.assertEqual(len(record), 64)  # __be32 size, __be16 select, __u16 reserved, char name[56]
+        self.assertEqual(vfio.FW_CFG_FILE_SIZE, len(record))
+        self.assertEqual(vfio.FW_CFG_FILE_FIELDS, (("size", 4), ("select", 2), ("reserved", 2), ("name", 56)))
+        self.assertEqual(vfio.ACPI_ROM_DIR_SELECTOR, 0x19)  # FW_CFG_FILE_DIR
+
+    @staticmethod
+    def _directory(entries, stride: int = 64) -> bytes:
+        import struct
+        blob = struct.pack(">I", len(entries))
+        for selector, size, name in entries:
+            blob += struct.pack(">IH", size, selector) + b"\x00\x00" + name.encode().ljust(stride - 8, b"\x00")
+        return blob
+
+    def _walk(self, blob: bytes, target: str):
+        """The AML walk replayed: records consumed in FW_CFG_FILE_FIELDS order, every field big-endian."""
+        count = int.from_bytes(blob[:4], "big")
+        pos = 4
+        for _ in range(min(count, vfio.ACPI_ROM_DIR_ENTRIES_MAX)):
+            record = blob[pos:pos + vfio.FW_CFG_FILE_SIZE]
+            pos += vfio.FW_CFG_FILE_SIZE
+            at, fields = 0, {}
+            for name, width in vfio.FW_CFG_FILE_FIELDS:
+                fields[name] = record[at:at + width]
+                at += width
+            if fields["name"].split(b"\x00")[0].decode() == target:
+                return int.from_bytes(fields["select"], "big"), int.from_bytes(fields["size"], "big")
+        return None  # NVSX stays 0xFFFF and the table answers a zero-length buffer
+
+    def test_the_walk_reads_the_entry_out_of_the_directory(self) -> None:
+        blob = self._directory([(0x0000, 1, "etc/boot-fail-wait"), (0x0001, 4096, "opt/other/file"),
+                                (0x1234, 169472, vfio.ACPI_ROM_FW_CFG_NAME), (0x0005, 64, "opt/nvdriver/other")])
+        self.assertEqual(self._walk(blob, vfio.ACPI_ROM_FW_CFG_NAME), (0x1234, 169472))
+
+    def test_a_record_that_is_two_bytes_short_never_matches(self) -> None:
+        # the first version of this table stepped 62 bytes and found nothing: the reserved __u16 is
+        # what makes the stride 64, and a short stride drifts across every following record
+        entries = [(0x0001, 4096, "opt/other/file"), (0x1234, 1024, vfio.ACPI_ROM_FW_CFG_NAME)]
+        self.assertIsNone(self._walk(self._directory(entries, stride=62), vfio.ACPI_ROM_FW_CFG_NAME))
+        self.assertEqual(self._walk(self._directory(entries), vfio.ACPI_ROM_FW_CFG_NAME), (0x1234, 1024))
+
+    def test_the_walk_stops_at_the_entry_bound(self) -> None:
+        # a directory claiming more records than the bound must not be walked past it: the entry that
+        # sits beyond the bound is not found, exactly as the generated NVLD leaves NVSX unset
+        entries = [(i, 8, f"opt/other/{i}") for i in range(vfio.ACPI_ROM_DIR_ENTRIES_MAX)]
+        entries.append((0x1234, 4096, vfio.ACPI_ROM_FW_CFG_NAME))
+        self.assertIsNone(self._walk(self._directory(entries), vfio.ACPI_ROM_FW_CFG_NAME))
+        self.assertEqual(self._walk(self._directory(entries[:8] + [entries[-1]]), vfio.ACPI_ROM_FW_CFG_NAME),
+                         (0x1234, 4096))  # the same entry, now inside the bound
+
+    # ---- the table itself
+    def test_the_table_is_a_valid_ssdt_for_whatever_path_it_is_given(self) -> None:
+        import struct
+        for path in ("\\_SB_.PCI0.S08_.S00_", "\\_SB_.PCI0.SE0_.S01_", "\\_SB_.PCI0.S20_.S00_"):
+            aml = vfio.build_acpi_rom_ssdt_aml(path)
+            with self.subTest(path=path):
+                sig, length, rev, _csum, oem_id, oem_tid, _r, cid, _cr = struct.unpack_from(
+                    "<4sIBB6s8sI4sI", aml, 0)
+                self.assertEqual((sig, rev, cid), (b"SSDT", 2, b"NVRS"))
+                self.assertEqual((oem_id, oem_tid), (b"NVRS  ", b"NVRSPROM"))
+                self.assertEqual(length, len(aml))
+                self.assertEqual(sum(aml) & 0xFF, 0)  # the checksum byte makes the whole table sum to zero
+                self.assertIn(vfio._aml_path(path), aml)
+                for token in (b"NVCS", b"NVCD", b"NVSE", b"NVBY", b"NVFN", b"NVNB", b"NVSX", b"NVSZ",
+                              b"NVST", b"NVRB", b"NVGB", b"NVSS", b"NVR2", b"NVR4", b"NVLD", b"_ROM"):
+                    self.assertIn(vfio._aml_nameseg(token.decode()), aml)
+                self.assertIn(vfio.ACPI_ROM_FW_CFG_NAME.encode() + b"\x00", aml)
+
+    def test_the_table_is_independent_of_the_image_and_of_the_host(self) -> None:
+        aml = vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_")
+        self.assertEqual(aml, vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_"))  # no timestamps inside
+        self.assertLess(len(aml), 4096)  # the image goes through fw_cfg, never through the table
+
+    def test_the_table_arguments_are_validated(self) -> None:
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_", fw_cfg_name="x" * 56)
+        with self.assertRaisesRegex(ValueError, "cache size"):
+            vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_", max_size=vfio.ACPI_ROM_MAX_SIZE + 1)
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            vfio.build_acpi_rom_ssdt_aml("_SB_.PCI0.S08_.S00_")
+        with self.assertRaisesRegex(ValueError, "no name segment"):
+            vfio.build_acpi_rom_ssdt_aml("\\")
+
+    # ---- the image is checked before QEMU starts, and an oversized image is refused, not cut down
+    def test_an_unusable_image_is_refused_and_a_usable_one_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            big = root / "big.bin"
+            big.write_bytes(b"\x00" * (vfio.ACPI_ROM_MAX_SIZE + 1))
+            good = root / "good.bin"
+            good.write_bytes(b"\x55\xaa" * 64)
+            for path, why in ((str(root / "absent.bin"), "missing"), (str(empty), "empty"),
+                              (str(big), "oversized"), (str(root), "a directory")):
+                msg = vfio.acpi_rom_refusal(path)
+                self.assertIsNotNone(msg, why)
+                self.assertIn("--acpi-rom", msg, why)
+            self.assertIn("refused rather than truncated", vfio.acpi_rom_refusal(str(big)))
+            self.assertIsNone(vfio.acpi_rom_refusal(str(good)))
+            self.assertIn("exceeds the 64-byte", vfio.acpi_rom_refusal(str(good), max_size=64))
+            self.assertIsNone(vfio.acpi_rom_refusal(str(big), max_size=vfio.ACPI_ROM_MAX_SIZE + 1))
+            self.assertIn("--other-flag", vfio.acpi_rom_refusal(str(empty), label="--other-flag"))
+
+    def test_validate_inputs_checks_the_image_after_the_other_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            args = mock.Mock(romfile=None, extra_blk=[], home_mount=None, stock_kmods_dir=None,
+                            bdf=["0000:01:00.0"], out_dir=None, acpi_rom=str(Path(td) / "absent.bin"))
+            with mock.patch.object(vfio.shutil, "which", return_value="/usr/bin/qemu-system-x86_64"), \
+                    mock.patch.object(vfio, "KVM_DEVICE", Path(td)):
+                self.assertIn("--acpi-rom", str(vfio.validate_inputs(args, sys_root=Path(td))))
+
+    @unittest.skipUnless(shutil.which("iasl") or shutil.which("iasl6"), "iasl is not installed")
+    def test_the_generated_table_decompiles_to_the_intended_asl(self) -> None:
+        iasl = shutil.which("iasl") or shutil.which("iasl6")
+        with tempfile.TemporaryDirectory() as td:
+            table = Path(td) / "rom.aml"
+            table.write_bytes(vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_"))
+            r = subprocess.run([iasl, "-d", str(table)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            dsl = (Path(td) / "rom.dsl").read_text()
+            for expected in ("OperationRegion (NVCS, SystemIO, 0x0510, 0x02)",
+                             "OperationRegion (NVCD, SystemIO, 0x0511",
+                             "Field (NVCS, WordAcc, NoLock, Preserve)", "NVSE,   16", "NVBY,   8",
+                             'Name (NVFN, Buffer (0x13)', '"opt/nvdriver/vbios"',
+                             "Name (NVRB, Buffer (0x00040000)", "Method (_ROM, 2, Serialized)",
+                             "Method (NVLD, 0, NotSerialized)"):
+                self.assertIn(expected, dsl)
+
+
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
         line = vfio.stock_drm_preload_line("6.8.12-30-pve")
@@ -1650,7 +1843,7 @@ class MainEndToEndTests(unittest.TestCase):
              ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
              taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
-             through_main: bool = False):
+             through_main: bool = False, real_devices: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1731,7 +1924,9 @@ class MainEndToEndTests(unittest.TestCase):
             return [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
                     *[str(sysfs / "bus/pci/devices" / b) for b in bdfs],
                     # with a ROM: the -machine/-device arguments of the REAL command line (the stub ignores them)
-                    *(real_device_args(real_build(*a, **k)) if k.get("romfile") else [])]
+                    # --romfile rewrites the device arguments, so those tests need the real ones;
+                    # real_devices asks for them without changing anything else (--acpi-rom reads them back)
+                    *(real_device_args(real_build(*a, **k)) if (k.get("romfile") or real_devices) else [])]
         out = io.StringIO()
         (td / "bin").mkdir()
         (td / "bin/qemu-system-x86_64").write_text("#!/bin/sh\nexit 0\n")
@@ -2384,6 +2579,70 @@ class MainEndToEndTests(unittest.TestCase):
             script = 'mark() { :; }\n' + body + 'mark "NV_RS_VFIO_RUN_END rc=$RC"\necho "rc=$RC"\n'
             out = subprocess.run(["sh"], input=script, capture_output=True, text=True, timeout=30)
             self.assertEqual(out.stdout.strip(), f"rc={rc}", (cmd, out.stderr))
+
+    def test_acpi_rom_options_are_refused_before_anything_is_locked_or_unbound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            image = root / "image.bin"
+            image.write_bytes(b"\x55\xaa" * 64)
+            (root / "empty.bin").write_bytes(b"")
+            (root / "oversized.bin").write_bytes(b"\x00" * (vfio.ACPI_ROM_MAX_SIZE + 1))
+            bdf0 = self.BDFS[:1]
+            for argv, why in (
+                    (("--acpi-rom", str(image), "--romfile", str(image)), "--romfile is a different transport"),
+                    (("--acpi-rom", str(image), "--acpi-pr3"), "--acpi-pr3 injects its own table"),
+                    (("--acpi-rom", str(root / "absent.bin")), "missing image"),
+                    (("--acpi-rom", str(root / "empty.bin")), "empty image"),
+                    (("--acpi-rom", str(root / "oversized.bin")), "image larger than the cache"),
+                    (("--acpi-rom", str(root)), "not a regular file")):
+                rc, report, drivers, qemu_ran, steps = self._run(bdfs=bdf0, extra_argv=argv)
+                self.assertNotEqual(rc, 0, why)
+                self.assertIsNone(report, why)  # refused in phase A, before even the run directory
+                self.assertEqual((qemu_ran, steps), (False, []), why)
+                self.assertEqual(drivers, {b: "nouveau" for b in bdf0}, why)
+            self.assertNotEqual(self._run(extra_argv=("--acpi-rom", str(image)))[0], 0)  # two --bdf
+            self.assertIsNone(self.calls["qemu_build"], "one --bdf only")
+
+    def test_acpi_rom_stages_a_private_copy_and_injects_the_table(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            image = Path(td) / "image.bin"
+            image.write_bytes(b"\x55\xaa" + bytes(range(256)) * 8)
+            seen: dict = {}
+            real_stream = vfio.run_qemu_streaming
+
+            def watch(cmd, *a, **k):  # the private run directory does not outlive the run
+                joined = " ".join(self.calls["qemu_build"][1]["extra_args"])
+                for flag in ("-acpitable file=", f"-fw_cfg name={vfio.ACPI_ROM_FW_CFG_NAME},file="):
+                    path = Path(joined.partition(flag)[2].split()[0])
+                    seen[flag] = (path, path.read_bytes())
+                return real_stream(cmd, *a, **k)
+
+            with mock.patch.object(vfio, "run_qemu_streaming", watch):
+                rc, report, drivers, qemu_ran, steps = self._run(bdfs=self.BDFS[:1], real_devices=True,
+                                                                 extra_argv=("--acpi-rom", str(image)))
+            self.assertIsNotNone(report)
+            self.assertTrue(qemu_ran)
+            args, kw = self.calls["qemu_build"]
+            self.assertEqual(list(args[0]), [self.BDFS[0]])
+            self.assertTrue(kw["rombar_off"])  # the guest must not have an option ROM BAR to execute
+            self.assertIsNone(kw["romfile"])  # and never romfile=
+            joined = " ".join(kw["extra_args"])
+            self.assertIn("-acpitable file=", joined)
+            self.assertIn(f"-fw_cfg name={vfio.ACPI_ROM_FW_CFG_NAME},file=", joined)
+            self.assertNotIn(str(image), joined)  # QEMU gets the copy, not the operator's path
+            devices = report["config"]["guest_devices"]
+            self.assertFalse(any("romfile=" in d for d in devices), devices)
+            self.assertTrue(any("rombar=0" in d for d in devices), devices)
+            self.assertIs(report["config"]["acpi_rom"], True)
+            self.assertIs(report["config"]["acpi_pr3"], False)
+            self.assertEqual(report["config"]["acpi_rom_sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
+            staged, blob = seen[f"-fw_cfg name={vfio.ACPI_ROM_FW_CFG_NAME},file="]
+            self.assertEqual(blob, image.read_bytes())  # copied whole: not truncated, not rewritten
+            self.assertEqual(staged.parent.name, "work")  # inside the private 0700 run directory
+            table, aml = seen["-acpitable file="]
+            self.assertEqual((aml[:4], sum(aml) & 0xFF), (b"SSDT", 0))
+            self.assertIn(vfio._aml_path("\\_SB_.PCI0.S08_.S00_"), aml)  # slot 1, host function 0 mirrored
+            self.assertEqual(table.parent, staged.parent)  # both files live in the same private directory
 
     def test_home_mount_covering_the_run_directory_is_refused_in_main(self) -> None:
         # _run puts the run directory under mkdtemp(), i.e. under tempfile.gettempdir(), whatever TMPDIR says
