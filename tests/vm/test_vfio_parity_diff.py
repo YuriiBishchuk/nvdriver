@@ -1735,6 +1735,23 @@ class LastRoundTests(unittest.TestCase):
                 self.assertEqual([d["field"] for d in res["strict_diffs"]], [f'suite["verified.{key}"]'])
                 self.assertEqual([d["field"] for d in res["volatile_deltas"]], [f"suite.verified.{key}"])
 
+    def test_the_acpi_rom_pair_must_be_consistent(self) -> None:
+        # an image served to the guest has to be identifiable by digest, and a digest has to mean an image was
+        # served; a report from before --acpi-rom exists carries neither field and is still comparable
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        self.assertEqual(vdiff.config_problems(rep(dict(_CFG)), rep(dict(_CFG))), [])  # neither field at all
+        for cfg in ({**_CFG, "acpi_rom": True, "acpi_rom_sha256": "a" * 64},  # served and hashed
+                    {**_CFG, "acpi_rom": False, "acpi_rom_sha256": None}):  # the runner's own "no ACPI ROM"
+            self.assertEqual(vdiff.config_problems(rep(cfg), rep(cfg)), [], cfg)
+        for mutate in (lambda c: c.update(acpi_rom=True), lambda c: c.update(acpi_rom=True, acpi_rom_sha256="zz"),
+                       lambda c: c.update(acpi_rom=True, acpi_rom_sha256=None),
+                       lambda c: c.update(acpi_rom=False, acpi_rom_sha256="a" * 64),
+                       lambda c: c.update(acpi_rom="yes", acpi_rom_sha256="a" * 64),
+                       lambda c: c.update(acpi_rom_sha256="a" * 64)):
+            bad = dict(_CFG)
+            mutate(bad)
+            self.assertTrue(vdiff.config_problems(rep(bad), rep(bad)), bad)
+
     def test_only_a_timing_field_itself_is_exempt_in_suite_summaries(self) -> None:
         def suite(elapsed):
             return "PASS a ok\n" + json.dumps({"passed": True, "elapsed_ms": elapsed}) + "\n"

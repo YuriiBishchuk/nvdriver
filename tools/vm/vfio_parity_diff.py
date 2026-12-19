@@ -518,6 +518,18 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
         elif not rom and rom_hash is not None:
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a hash is recorded although no ROM file was used"})
+        # --acpi-rom is recorded the same way and means the same thing: served implies a known digest, and a
+        # digest implies something was served. Unlike --romfile the field did not always exist, so a report
+        # carrying neither half of the pair stays comparable - a half-recorded pair is the doubt worth refusing.
+        acpi, acpi_hash = cfg.get("acpi_rom"), cfg.get("acpi_rom_sha256")
+        if acpi is None and acpi_hash is None:
+            pass  # an older runner: no ACPI ROM was served, and the option it would have come from did not exist
+        elif type(acpi) is not bool:
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "the report does not say whether an ACPI ROM was served"})
+        elif acpi and not (isinstance(acpi_hash, str) and re.fullmatch(r"[0-9a-f]{64}", acpi_hash)):
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "an ACPI ROM was served but its hash is unknown"})
+        elif not acpi and acpi_hash is not None:
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "a hash is recorded although no ACPI ROM was served"})
         if not isinstance(cfg.get("host_userspace"), dict) or not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")

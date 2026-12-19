@@ -1108,15 +1108,48 @@ class AcpiRomTests(unittest.TestCase):
     def _plan(*devices: str) -> list:
         return ["qemu", "-machine", "q35,accel=kvm", *(x for d in devices for x in ("-device", d))]
 
-    # ---- the ACPI path is derived from the device plan, so no laptop's topology is baked in
+    # ---- the ACPI path is read back from the device plan, so no laptop's topology is baked in
     def test_the_path_names_the_port_slot_and_the_mirrored_function(self) -> None:
         cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1",
-                         "vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0")
+                         "vfio-pci,host=0000:01:00.0,bus=rp0,addr=0x00.0,rombar=0")
         self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S08_.S00_")
 
     def test_the_path_moves_with_the_slot_instead_of_assuming_one(self) -> None:
-        cmd = self._plan("pcie-root-port,id=rp2,slot=4,chassis=4", "vfio-pci,host=0000:01:00.0,bus=rp2")
+        cmd = self._plan("pcie-root-port,id=rp2,slot=4,chassis=4",
+                         "vfio-pci,host=0000:01:00.0,bus=rp2,addr=0x00.0")
         self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S20_.S00_")
+
+    def test_an_endpoint_the_plan_does_not_place_is_refused(self) -> None:
+        # the host BDF is not the guest devfn: QEMU puts an unplaced device at the first free devfn, so
+        # 0000:05:02.0 becomes S00_ in the guest while the host says S10_. A _ROM under a node that is not
+        # there is simply never found, so the runner refuses to guess instead of shipping a dead table.
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1",
+                         "vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0")
+        with self.assertRaisesRegex(ValueError, "no addr="):
+            vfio.guest_acpi_path(cmd, "0000:05:02.0")
+
+    def _rom_plan(self, bdf: str, **kw) -> list:
+        return vfio.build_qemu_cmd([bdf], ram_mb=4096, hole64_gb=32, root=Path("/repo"), extra_args=[],
+                                   vmlinuz=Path("/v"), initramfs=Path("/i"), rombar_off=True, **kw)
+
+    def test_the_rom_plan_places_what_it_names(self) -> None:
+        # --acpi-rom on a card that sits on host slot 5, function 0, with no companions: the endpoint and
+        # the root port both get an explicit address, and the derived path is S00_ (guest) not S10_ (host)
+        cmd = self._rom_plan("0000:05:02.0", acpi_rom=True)
+        self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,rombar=0", cmd)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_the_rom_plan_keeps_the_multifunction_placement_for_companions(self) -> None:
+        cmd = self._rom_plan("0000:05:02.0", acpi_rom=True, companions={"0000:05:02.0": ["0000:05:02.1"]})
+        self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,multifunction=on,rombar=0", cmd)
+        self.assertIn("vfio-pci,host=0000:05:02.1,bus=rp0,addr=0x00.1", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_a_plan_without_the_rom_table_leaves_the_placing_to_qemu(self) -> None:
+        # the pinning belongs to --acpi-rom alone: nothing else's command line changes
+        self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0", self._rom_plan("0000:05:02.0"))
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1", self._rom_plan("0000:05:02.0"))
 
     def test_the_path_uses_a_pinned_address_and_a_second_function(self) -> None:
         cmd = self._plan("pcie-root-port,id=rp0,bus=pcie.0,addr=1c.0",
@@ -1152,11 +1185,11 @@ class AcpiRomTests(unittest.TestCase):
         self.assertEqual(vfio._qemu_opts("vfio-pci,host=0000:01:00.0,romfile=/a,,b/c"),
                          {"host": "0000:01:00.0", "romfile": "/a,b/c"})
 
-    def test_devfn_comes_from_addr_then_slot_then_the_fallback(self) -> None:
+    def test_devfn_comes_from_addr_then_slot_and_never_from_a_guess(self) -> None:
         self.assertEqual(vfio._qemu_devfn({"addr": "0x00.1"}), 0x01)
         self.assertEqual(vfio._qemu_devfn({"slot": "4"}), 0x20)
         self.assertEqual(vfio._qemu_devfn({"slot": "4", "addr": "0x01.0"}), 0x08)  # addr wins
-        self.assertEqual(vfio._qemu_devfn({}, fallback=0x08), 0x08)
+        self.assertIsNone(vfio._qemu_devfn({}))  # nothing fixes it: the caller refuses rather than assumes
         for opts in ({"addr": "zz"}, {"addr": "0x20.0"}, {"slot": "x"}):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 vfio._qemu_devfn(opts)
@@ -1215,6 +1248,25 @@ class AcpiRomTests(unittest.TestCase):
                          (0x1234, 4096))  # the same entry, now inside the bound
 
     # ---- the table itself
+    def test_the_generated_table_consumes_the_reserved_word(self) -> None:
+        # the simulated walk above proves the layout; this proves the AML that ships follows it field for
+        # field: size, then select, then the reserved __u16 read as a statement of its own, then the name
+        record = (vfio._aml_store(vfio._aml_invoke("NVR4"), vfio._aml_local(2))
+                  + vfio._aml_store(vfio._aml_invoke("NVR2"), vfio._aml_local(3))
+                  + vfio._aml_invoke("NVR2")
+                  + vfio._aml_store(vfio._aml_const(0), vfio._aml_local(5)))
+        aml = vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_")
+        self.assertIn(record, aml)  # a dropped reserved read (the 62-byte stride bug) breaks this match
+        self.assertEqual(aml.count(vfio._aml_nameseg("NVR2")), 3)  # the method, the select, the reserved word
+
+    def test_the_generated_table_bounds_the_offset_before_adding_it(self) -> None:
+        # AML integers wrap at 64 bits, so Arg0 near 2**64 plus a small Arg1 would land back inside the
+        # image and the sum bound alone would accept it: the guard has to read Arg0 itself
+        guarded = (vfio._aml_if(vfio._aml_lgreater(vfio._aml_arg(0), vfio._aml_nameseg("NVSZ")),
+                                vfio._aml_return(vfio._aml_buffer_obj(0, b"")))
+                   + vfio._aml_add(vfio._aml_arg(0), vfio._aml_arg(1), vfio._aml_local(1)))
+        self.assertIn(guarded, vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_"))
+
     def test_the_table_is_a_valid_ssdt_for_whatever_path_it_is_given(self) -> None:
         import struct
         for path in ("\\_SB_.PCI0.S08_.S00_", "\\_SB_.PCI0.SE0_.S01_", "\\_SB_.PCI0.S20_.S00_"):
@@ -1268,6 +1320,79 @@ class AcpiRomTests(unittest.TestCase):
             self.assertIsNone(vfio.acpi_rom_refusal(str(big), max_size=vfio.ACPI_ROM_MAX_SIZE + 1))
             self.assertIn("--other-flag", vfio.acpi_rom_refusal(str(empty), label="--other-flag"))
 
+    def test_stage_rom_refuses_an_image_that_changed_after_the_preflight_check(self) -> None:
+        # acpi_rom_refusal() can only stat the path; the file the fd points at is what gets copied, so the
+        # bound is re-checked there - before a digest exists and long before a PCI lock is taken
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "image.bin"
+            src.write_bytes(b"\x55\xaa" * 64)
+            self.assertIsNone(vfio.acpi_rom_refusal(str(src)))
+            good = root / "good.bin"
+            self.assertEqual(
+                vfio.stage_rom(str(src), good, label="--acpi-rom", max_size=vfio.ACPI_ROM_MAX_SIZE,
+                               reject_empty=True), hashlib.sha256(src.read_bytes()).hexdigest())
+            self.assertEqual(good.read_bytes(), src.read_bytes())
+            src.write_bytes(b"\x00" * (vfio.ACPI_ROM_MAX_SIZE + 1))  # swapped for a bigger image since
+            grown = root / "grown.bin"
+            with self.assertRaisesRegex(ValueError, "refused rather than truncated"):
+                vfio.stage_rom(str(src), grown, label="--acpi-rom", max_size=vfio.ACPI_ROM_MAX_SIZE,
+                               reject_empty=True)
+            self.assertFalse(grown.exists())  # a refused image leaves no copy for a later run to find
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "is empty"):
+                vfio.stage_rom(str(empty), root / "empty.bin.staged", label="--acpi-rom",
+                               max_size=vfio.ACPI_ROM_MAX_SIZE, reject_empty=True)
+
+    def test_stage_rom_reads_no_more_than_the_limit_allows(self) -> None:
+        real_fdopen = vfio.os.fdopen
+        sizes: list = []
+
+        class Counting:  # the reads are counted on the fd itself, not on the file's size
+            def __init__(self, f):
+                self._f = f  # delegated, not subclassed: stage_rom's with-block still closes the real file
+
+            def read(self, size=-1):
+                data = self._f.read(size)
+                sizes.append(len(data))
+                return data
+
+            def fileno(self):
+                return self._f.fileno()
+
+            def __enter__(self):
+                self._f.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._f.__exit__(*exc)
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "huge.bin"
+            with open(src, "wb") as f:
+                f.truncate(1 << 30)  # sparse: a gigabyte to stat, and none of it may be copied
+            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: Counting(real_fdopen(fd, "rb"))):
+                with self.assertRaisesRegex(ValueError, "exceeds the"):
+                    vfio.stage_rom(str(src), Path(td) / "staged.bin", label="--acpi-rom", max_size=4096,
+                                   reject_empty=True)
+        self.assertLessEqual(sum(sizes), 4097)  # max_size + 1: enough to know it is too big, and nothing more
+
+    def test_stage_rom_without_a_limit_copies_the_whole_image_as_before(self) -> None:
+        # --romfile passes no limit: the ROM BAR can hold whatever the operator's file holds
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "r.rom"
+            blob = bytes(range(256)) * (1 + vfio.ACPI_ROM_MAX_SIZE // 256)  # past the _ROM cache, by design
+            src.write_bytes(blob)
+            staged = root / "staged.bin"
+            self.assertEqual(vfio.stage_rom(str(src), staged), hashlib.sha256(blob).hexdigest())
+            self.assertEqual(staged.read_bytes(), blob)
+            empty = root / "empty.rom"
+            empty.write_bytes(b"")
+            self.assertEqual(vfio.stage_rom(str(empty), root / "empty.staged"),
+                             hashlib.sha256(b"").hexdigest())  # --romfile never refused an empty image
+
     def test_validate_inputs_checks_the_image_after_the_other_options(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             args = mock.Mock(romfile=None, extra_blk=[], home_mount=None, stock_kmods_dir=None,
@@ -1285,6 +1410,9 @@ class AcpiRomTests(unittest.TestCase):
             r = subprocess.run([iasl, "-d", str(table)], capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             dsl = (Path(td) / "rom.dsl").read_text()
+            # the reserved word read on its own line is what makes a record 64 bytes rather than 62
+            self.assertEqual(len([ln for ln in dsl.splitlines() if re.match(r"^\s*NVR2\b", ln)]), 1, dsl)
+            self.assertEqual(len(re.findall(r"\bNVR2\b", dsl)), 3, dsl)  # method + select + reserved
             for expected in ("OperationRegion (NVCS, SystemIO, 0x0510, 0x02)",
                              "OperationRegion (NVCD, SystemIO, 0x0511",
                              "Field (NVCS, WordAcc, NoLock, Preserve)", "NVSE,   16", "NVBY,   8",
@@ -1916,17 +2044,21 @@ class MainEndToEndTests(unittest.TestCase):
 
         real_build = vfio.build_qemu_cmd
 
-        def real_device_args(c):
-            return [y for i, y in enumerate(c) if y in ("-machine", "-device") or (i and c[i - 1] in ("-machine", "-device"))]
+        def real_plan_args(c):
+            # the parts of the REAL command line that fix the guest: where the devices sit, and what is
+            # injected into them. The stub ignores them; the tests that need them read them back from argv.
+            keep = ("-machine", "-device", "-acpitable", "-fw_cfg")
+            return [y for i, y in enumerate(c) if y in keep or (i and c[i - 1] in keep)]
 
         def fake_qemu(*a, **k):
             calls["qemu_build"] = (a, k)
             return [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
                     *[str(sysfs / "bus/pci/devices" / b) for b in bdfs],
-                    # with a ROM: the -machine/-device arguments of the REAL command line (the stub ignores them)
+                    # with a ROM: the device plan of the REAL command line (the stub ignores it)
                     # --romfile rewrites the device arguments, so those tests need the real ones;
-                    # real_devices asks for them without changing anything else (--acpi-rom reads them back)
-                    *(real_device_args(real_build(*a, **k)) if (k.get("romfile") or real_devices) else [])]
+                    # real_devices asks for them without changing anything else: --acpi-rom reads back both
+                    # the addresses its _ROM table names and the -acpitable/-fw_cfg options that carry them
+                    *(real_plan_args(real_build(*a, **k)) if (k.get("romfile") or real_devices) else [])]
         out = io.StringIO()
         (td / "bin").mkdir()
         (td / "bin/qemu-system-x86_64").write_text("#!/bin/sh\nexit 0\n")
@@ -2611,13 +2743,22 @@ class MainEndToEndTests(unittest.TestCase):
             real_stream = vfio.run_qemu_streaming
 
             def watch(cmd, *a, **k):  # the private run directory does not outlive the run
-                joined = " ".join(self.calls["qemu_build"][1]["extra_args"])
-                for flag in ("-acpitable file=", f"-fw_cfg name={vfio.ACPI_ROM_FW_CFG_NAME},file="):
-                    path = Path(joined.partition(flag)[2].split()[0])
+                # the argv QEMU really gets, and one whole element per option value: splitting a joined
+                # string would cut a staged path that contains a space in half
+                seen["cmd"] = list(cmd)
+                for flag, prefix in (("-acpitable", "file="),
+                                     ("-fw_cfg", f"name={vfio.ACPI_ROM_FW_CFG_NAME},file=")):
+                    values = [v for opt, v in zip(cmd, cmd[1:], strict=False) if opt == flag]
+                    self.assertEqual(len(values), 1, cmd)  # the plan injects exactly one of each
+                    value = values[0]
+                    self.assertTrue(value.startswith(prefix), value)
+                    path = Path(value.removeprefix(prefix))
                     seen[flag] = (path, path.read_bytes())
                 return real_stream(cmd, *a, **k)
 
             with mock.patch.object(vfio, "run_qemu_streaming", watch):
+                # real_devices: the harness replaces build_qemu_cmd with a stub command line, and this test
+                # needs the real -device entries in it because that is what the _ROM table's path is derived from
                 rc, report, drivers, qemu_ran, steps = self._run(bdfs=self.BDFS[:1], real_devices=True,
                                                                  extra_argv=("--acpi-rom", str(image)))
             self.assertIsNotNone(report)
@@ -2626,22 +2767,22 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertEqual(list(args[0]), [self.BDFS[0]])
             self.assertTrue(kw["rombar_off"])  # the guest must not have an option ROM BAR to execute
             self.assertIsNone(kw["romfile"])  # and never romfile=
-            joined = " ".join(kw["extra_args"])
-            self.assertIn("-acpitable file=", joined)
-            self.assertIn(f"-fw_cfg name={vfio.ACPI_ROM_FW_CFG_NAME},file=", joined)
-            self.assertNotIn(str(image), joined)  # QEMU gets the copy, not the operator's path
+            self.assertTrue(kw["acpi_rom"])  # the plan pins the addresses the injected table names
+            self.assertNotIn(str(image), " ".join(seen["cmd"]))  # QEMU gets the copy, not the typed path
             devices = report["config"]["guest_devices"]
             self.assertFalse(any("romfile=" in d for d in devices), devices)
-            self.assertTrue(any("rombar=0" in d for d in devices), devices)
+            self.assertIn(f"vfio-pci,host={self.BDFS[0]},bus=rp0,addr=0x00.0,rombar=0", devices)
+            self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0", devices)
             self.assertIs(report["config"]["acpi_rom"], True)
             self.assertIs(report["config"]["acpi_pr3"], False)
+            self.assertIs(report["config"]["rombar_off"], True)  # the effective value, not the typed flag
             self.assertEqual(report["config"]["acpi_rom_sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
-            staged, blob = seen[f"-fw_cfg name={vfio.ACPI_ROM_FW_CFG_NAME},file="]
+            staged, blob = seen["-fw_cfg"]
             self.assertEqual(blob, image.read_bytes())  # copied whole: not truncated, not rewritten
             self.assertEqual(staged.parent.name, "work")  # inside the private 0700 run directory
-            table, aml = seen["-acpitable file="]
+            table, aml = seen["-acpitable"]
             self.assertEqual((aml[:4], sum(aml) & 0xFF), (b"SSDT", 0))
-            self.assertIn(vfio._aml_path("\\_SB_.PCI0.S08_.S00_"), aml)  # slot 1, host function 0 mirrored
+            self.assertIn(vfio._aml_path("\\_SB_.PCI0.S08_.S00_"), aml)  # the node this very plan builds
             self.assertEqual(table.parent, staged.parent)  # both files live in the same private directory
 
     def test_home_mount_covering_the_run_directory_is_refused_in_main(self) -> None:

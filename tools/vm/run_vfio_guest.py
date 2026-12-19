@@ -162,9 +162,16 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
                 subprocess.run(tools[src.suffix], stdin=in_f, stdout=out_f, check=True, timeout=30)
     return dst
 
-def stage_rom(src: str, dst: Path, label: str = "--romfile") -> str:
+def stage_rom(src: str, dst: Path, label: str = "--romfile", *, max_size: Optional[int] = None,
+              reject_empty: bool = False) -> str:
     """Copy the ROM file named by --romfile/--acpi-rom into the private run directory (one open, checked on the fd,
-    bytes read from the fd) and return the SHA-256 of the copy. QEMU is given the copy, never the original path."""
+    bytes read from the fd) and return the SHA-256 of the copy. QEMU is given the copy, never the original path.
+
+    `max_size` bounds the read itself to `max_size + 1` bytes taken off the opened fd and `reject_empty` refuses
+    0 bytes, so what the file is *while it is copied* decides, not the size `acpi_rom_refusal()` measured a moment
+    earlier: an image that was swapped or grew after preflight is refused before any digest is published, and the
+    refused copy is removed instead of being left for a later run. Both are unset for --romfile, which has no size
+    limit and keeps streaming the whole file."""
     try:
         fd = os.open(src, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as exc:
@@ -173,10 +180,25 @@ def stage_rom(src: str, dst: Path, label: str = "--romfile") -> str:
         if not stat.S_ISREG(os.fstat(in_f.fileno()).st_mode):
             raise ValueError(f"{label} {src}: must be a regular file")
         digest = hashlib.sha256()
+        size = 0
+        cap = None if max_size is None else max_size + 1
         with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as out_f:
-            for chunk in iter(lambda: in_f.read(1 << 20), b""):
+            while cap is None or size < cap:
+                chunk = in_f.read(1 << 20 if cap is None else min(1 << 20, cap - size))
+                if not chunk:
+                    break
                 digest.update(chunk)
                 out_f.write(chunk)
+                size += len(chunk)
+        problem = None
+        if reject_empty and size == 0:
+            problem = "is empty, there is no ROM image to serve"
+        elif max_size is not None and size > max_size:
+            problem = (f"{size} bytes exceeds the {max_size}-byte guest _ROM cache; the image is refused "
+                       "rather than truncated")
+        if problem:  # nothing published: no digest, and no half copy a later run could mistake for the image
+            dst.unlink(missing_ok=True)
+            raise ValueError(f"{label} {src}: {problem}")
     return digest.hexdigest()
 
 def _present(dir_fd: int, name: str) -> bool:
@@ -1757,14 +1779,21 @@ def vfio_slot_device_args(
     *,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    pin_addr: bool = False,
 ) -> List[str]:
     """`-device vfio-pci` args for the target plus its same-slot companions on one guest slot.
 
     Each device keeps its host function number as guest function; function 0 carries
     `multifunction=on`. A group without a function-0 device cannot be exposed as multifunction.
+
+    `pin_addr` states that guest function even when there are no companions, which is what --acpi-rom
+    needs: the generated `_ROM` table names a guest node, and a node is only nameable if the plan put the
+    device there instead of leaving QEMU to take the first free devfn (which is 0x00 whatever the host slot
+    or function was).
     """
     if not comps:
-        return ["-device", build_vfio_device_arg(bdf, bus, rombar_off=rombar_off, romfile=romfile)]
+        addr = f"0x00.{int(bdf.rsplit('.', 1)[1], 16)}" if pin_addr else None
+        return ["-device", build_vfio_device_arg(bdf, bus, rombar_off=rombar_off, romfile=romfile, addr=addr)]
     devs = [(bdf, True)] + [(c, False) for c in comps]
     fns = [int(b.rsplit(".", 1)[1], 16) for b, _ in devs]
     if len(set(fns)) != len(fns) or 0 not in fns:
@@ -2044,9 +2073,10 @@ def _qemu_opts(value: str) -> Dict[str, str]:
     return out
 
 
-def _qemu_devfn(opts: Dict[str, str], *, fallback: Optional[int] = None) -> Optional[int]:
-    """Where QEMU places a `-device`: an explicit `addr=`, else the `slot=` a bridge was given,
-    else `fallback` (for vfio-pci that is the host function, which is the address QEMU mirrors)."""
+def _qemu_devfn(opts: Dict[str, str]) -> Optional[int]:
+    """Where QEMU places a `-device`: an explicit `addr=`, else the `slot=` a bridge was given, else None.
+    None means the plan does not fix the address, and there is no safe guess for it: QEMU puts an
+    unplaced device at the first free devfn of its bus, which is not the host devfn."""
     addr = opts.get("addr")
     if addr is not None:
         dev, _, fn = addr.partition(".")
@@ -2063,7 +2093,7 @@ def _qemu_devfn(opts: Dict[str, str], *, fallback: Optional[int] = None) -> Opti
             return int(slot, 10) << 3
         except ValueError:
             raise ValueError(f"slot={slot!r} is not a PCI slot number") from None
-    return fallback
+    return None
 
 
 def guest_acpi_path(qemu_cmd: Sequence[str], bdf: str) -> str:
@@ -2071,10 +2101,11 @@ def guest_acpi_path(qemu_cmd: Sequence[str], bdf: str) -> str:
 
     q35 names every PCI node `S%.02X` of its devfn (the convention build_pr3_ssdt_aml() documents
     and a guest confirmed through /sys/bus/pci/devices/<bdf>/firmware_node/path), so the path is one
-    segment per hop: the host bridge, every bridge between it and the device, then the device. What
-    the plan says fixes each devfn (`addr=`, else `slot=` for a bridge, else the mirrored host
-    function for a passed-through device), so no laptop's topology is baked in: the same code names
-    a card on a different root port, a different function, or a different slot.
+    segment per hop: the host bridge, every bridge between it and the device, then the device. Only
+    what the plan itself fixes counts (`addr=`, else `slot=` for a bridge): a hop whose address the
+    plan leaves to QEMU is refused rather than guessed, because the host BDF says nothing about where
+    the guest places the function. So no laptop's topology is baked in, and the same code names a
+    card on a different root port, a different function, or a different slot.
     """
     bridges: Dict[str, Dict[str, str]] = {}
     target: Optional[Dict[str, str]] = None
@@ -2107,12 +2138,11 @@ def guest_acpi_path(qemu_cmd: Sequence[str], bdf: str) -> str:
             raise ValueError(f"the guest bridge {bridge.get('id')!r} has neither addr= nor slot=, "
                              "so its ACPI name is not knowable before QEMU runs")
         segs.append(("S%02X" % devfn).ljust(4, "_"))
-    dev, _, fn = bdf.rsplit(":", 1)[-1].partition(".")
-    try:
-        host_devfn = (int(dev, 16) << 3) | int(fn or "0", 16)
-    except ValueError:
-        raise ValueError(f"{bdf}: not a PCI BDF") from None
-    segs.append(("S%02X" % _qemu_devfn(target, fallback=host_devfn)).ljust(4, "_"))
+    devfn = _qemu_devfn(target)
+    if devfn is None:  # the host BDF is not the guest devfn: 0000:05:02.0 lands at 0x00, not at 0x10
+        raise ValueError(f"{bdf}: the device plan gives it no addr=, so QEMU picks its devfn and the "
+                         "guest ACPI name is not knowable before QEMU runs")
+    segs.append(("S%02X" % devfn).ljust(4, "_"))
     return "\\" + ".".join(segs)
 
 
@@ -2151,9 +2181,10 @@ def build_acpi_rom_ssdt_aml(acpi_path: str, *, fw_cfg_name: str = ACPI_ROM_FW_CF
     find nothing). The image is loaded once, lazily, into an AML buffer on the first call, so every
     later read is one Mid() slice and no read depends on the stream position at all.
 
-    The consumer requires an ACPI_TYPE_BUFFER of at least the requested length and answers a short
-    one by halving its chunk (4096 -> 512), so a request crossing the end of the loaded image
-    returns a zero-length buffer, which is how a vendor `_ROM` reports a short read. Any failure
+    The consumer requires an ACPI_TYPE_BUFFER of at least the requested length, and this table answers
+    anything it cannot serve - a length above the 4096-byte chunk bound, an offset or an end beyond the
+    loaded image, a slice shorter than asked for - with a zero-length buffer, which is how a vendor
+    `_ROM` reports a short read. Any failure
     (no such entry, empty entry, larger than the cache) leaves every read answering that way: the
     driver then behaves exactly as if `_ROM` did not exist, so this table cannot hang a guest or
     feed it a truncated image. Generated in AML like build_pr3_ssdt_aml(), so `iasl` stays optional.
@@ -2257,6 +2288,9 @@ def build_acpi_rom_ssdt_aml(acpi_path: str, *, fw_cfg_name: str = ACPI_ROM_FW_CF
     rom = (_aml_if(_aml_lequal(nvst, _aml_const(0)), _aml_invoke("NVLD"))
            + _aml_if(_aml_lnot(_aml_lequal(nvst, _aml_const(1))), _aml_return(empty))
            + _aml_if(_aml_lgreater(_aml_arg(1), _aml_const(ACPI_ROM_MAX_CHUNK)), _aml_return(empty))
+           # Arg0 first, before it is added: AML integers wrap at 64 bits, so an offset near 2**64 would
+           # turn Arg0 + Arg1 into a small number and the NVSZ bound below would accept a read past the image.
+           + _aml_if(_aml_lgreater(_aml_arg(0), nvsz), _aml_return(empty))
            + _aml_add(_aml_arg(0), _aml_arg(1), _aml_local(1))
            + _aml_if(_aml_lgreater(_aml_local(1), nvsz), _aml_return(empty))
            + _aml_store(_aml_mid(nvrb, _aml_arg(0), _aml_arg(1)), _aml_local(0))
@@ -2657,11 +2691,17 @@ def build_qemu_cmd(
     companions: Optional[Dict[str, List[str]]] = None,
     qemu: str = "qemu-system-x86_64",
     pidfile: Optional[Path] = None,
+    acpi_rom: bool = False,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
 
     QEMU is launched directly (the runner is root): it is our child, inherits the lock fds and
-    receives our signals."""
+    receives our signals.
+
+    `acpi_rom` pins the addresses the injected `_ROM` table names: the root port gets an explicit
+    `addr=` for the devfn its `slot=` already implies, and the endpoint an explicit `addr=` for the
+    function it mirrors, so `guest_acpi_path()` reads back exactly this plan and never has to guess.
+    The pinning changes nothing about where the devices would have been placed."""
     qemu_cmd = [
         qemu,
         "-machine", "q35,accel=kvm",
@@ -2705,11 +2745,14 @@ def build_qemu_cmd(
             rp_arg = f"pcie-root-port,id={rp_id},slot={slot},chassis={slot}"
             if acpi_ssdt is not None and idx == 0:
                 rp_arg += ",bus=pcie.0,addr=1c.0"
+            elif acpi_rom and idx == 0:  # stated, not implied: slot N sits at devfn N<<3 on pcie.0
+                rp_arg += f",bus=pcie.0,addr={slot:02x}.0"
             comps = comp_map.get(bdf, [])
             qemu_cmd += [
                 "-device", rp_arg,
             ]
-            qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile)
+            qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile,
+                                              pin_addr=acpi_rom)
     qemu_cmd += [
         # Read-only on the QEMU side AND in the guest mount: the guest alone could remount rw.
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
@@ -3004,11 +3047,23 @@ def run_self_check() -> int:
         except RuntimeError:
             pass
 
-    # 2a. --acpi-rom: the guest ACPI path is derived from the device plan, never hardcoded.
+    # 2a. --acpi-rom: the guest ACPI path is read back from the device plan, never hardcoded or guessed.
     _rp_cmd = ["qemu", "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
-               "-device", "vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0"]
+               "-device", "vfio-pci,host=0000:01:00.0,bus=rp0,addr=0x00.0,rombar=0"]
     _check(guest_acpi_path(_rp_cmd, "0000:01:00.0") == "\\_SB_.PCI0.S08_.S00_",
            "_ROM path behind a slot-1 root port")
+    # a host slot other than 0 is the case the old host-devfn fallback got wrong: QEMU is told 0x00 here
+    _plan5 = build_qemu_cmd(["0000:05:02.0"], ram_mb=4096, hole64_gb=32, root=Path("/r"), extra_args=[],
+                            vmlinuz=Path("/v"), initramfs=Path("/i"), rombar_off=True, acpi_rom=True)
+    _check(guest_acpi_path(_plan5, "0000:05:02.0") == "\\_SB_.PCI0.S08_.S00_",
+           "the pinned plan names the node QEMU builds, not the host slot")
+    _check("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,rombar=0" in _plan5, "the endpoint address is explicit")
+    try:  # an address the plan leaves to QEMU is not knowable: refusing beats naming the wrong node
+        guest_acpi_path(["qemu", "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
+                         "-device", "vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0"], "0000:05:02.0")
+        raise AssertionError("expected an unplanned guest address to be refused")
+    except ValueError:
+        pass
     _check(guest_acpi_path(
         ["qemu", "-device", "pcie-root-port,id=rp7,bus=pcie.0,addr=1c.0",
          "-device", "vfio-pci,host=0000:01:00.1,bus=rp7,addr=0x00.1"], "0000:01:00.1")
@@ -3490,7 +3545,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         # QEMU gets a private copy of the image, and the SSDT is written after the device plan exists
         # because the ACPI path it names is derived from that plan (guest_acpi_path()).
         acpi_rom_copy = out_dir / "acpi-rom.bin"
-        acpi_rom_sha256 = stage_rom(args.acpi_rom, acpi_rom_copy, label="--acpi-rom")
+        # the cache bound is enforced on the bytes read here, not on the preflight stat: an image that grew
+        # or was replaced since validate_inputs() is refused before a digest exists and before any lock
+        acpi_rom_sha256 = stage_rom(args.acpi_rom, acpi_rom_copy, label="--acpi-rom",
+                                    max_size=ACPI_ROM_MAX_SIZE, reject_empty=True)
         acpi_rom_ssdt = out_dir / "acpi-rom-ssdt.aml"
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
@@ -3535,10 +3593,14 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         acpi_ssdt=acpi_ssdt,
         companions=companions,
         pidfile=pidfile,
+        acpi_rom=bool(acpi_rom_copy),
     )
     if acpi_rom_ssdt is not None:  # the path is only knowable from the finished device plan
-        acpi_rom_ssdt.write_bytes(build_acpi_rom_ssdt_aml(
-            guest_acpi_path(qemu_cmd, bdfs[0])))  # private 0700 dir, like the PR3 table
+        try:
+            path = guest_acpi_path(qemu_cmd, bdfs[0])
+        except ValueError as exc:
+            ap.error(f"--acpi-rom: {exc} (host phase: nothing was locked or unbound)")
+        acpi_rom_ssdt.write_bytes(build_acpi_rom_ssdt_aml(path))  # private 0700 dir, like the PR3 table
     flag.check()
 
     base = {
@@ -3558,7 +3620,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
             "pass_audio": bool(args.pass_audio),
-            "rombar_off": bool(args.rombar_off),
+            "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
             "acpi_rom": bool(args.acpi_rom),  # as --romfile: the option is recorded, the image is hashed
