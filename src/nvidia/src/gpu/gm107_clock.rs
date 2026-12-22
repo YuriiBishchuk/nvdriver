@@ -28,6 +28,7 @@ pub const fn uses_pll_mclk_readback(chip: ChipId) -> bool {
             | ChipId::Gm206
             | ChipId::Gp106
             | ChipId::Gp102
+            | ChipId::Gp107
     )
 }
 
@@ -485,10 +486,11 @@ mod tests {
             ChipId::Gm206,
             ChipId::Gp106,
             ChipId::Gp102,
+            ChipId::Gp107,
         ] {
             assert!(uses_pll_mclk_readback(chip), "{chip:?}");
         }
-        for chip in [ChipId::Gp100, ChipId::Gp104, ChipId::Gp107, ChipId::Gp108] {
+        for chip in [ChipId::Gp100, ChipId::Gp104, ChipId::Gp108] {
             assert!(!uses_pll_mclk_readback(chip), "{chip:?}");
         }
     }
