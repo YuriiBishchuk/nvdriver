@@ -2205,8 +2205,11 @@ def build_acpi_rom_ssdt_aml(acpi_path: str, *, fw_cfg_name: str = ACPI_ROM_FW_CF
     is streaming: `_ROM` is Serialized, which orders the driver's own calls but not a concurrent
     fw_cfg sysfs reader or another AML user of those ports, and that is what the one-pass load into
     an AML buffer is for - after it a read is a Mid() slice with no stream position left to lose.
-    Nothing here re-checks the bytes it serves: the driver's own ROM parser validates the image header
-    and checksums downstream, so a wrong image degrades to "no ROM" rather than to a half-parsed one.
+    Nothing here re-checks the bytes it serves; the driver's own ROM parser validates the image
+    header and checksums downstream. That check is per image, not all-or-nothing: once a graphics
+    image has been accepted, a later failure keeps the prefix - finalize marks it last, pads to
+    the declared length with 0xff and returns success (src/nvidia/src/gpu/rom_acpi.rs:158-165,
+    :231-257) - so a wrong image can yield a short ROM just as easily as no ROM at all.
     Generated in AML like build_pr3_ssdt_aml(), so `iasl` stays optional.
     """
     name_bytes = fw_cfg_name.encode("ascii", "strict")
