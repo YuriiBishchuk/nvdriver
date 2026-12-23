@@ -1102,8 +1102,524 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
 
+# ---- decoding and executing the emitted AML -----------------------------------------------------
+#
+# `build_acpi_rom_ssdt_aml()` writes the table as raw bytes, so a Python replay of the fw_cfg walk
+# proves the replay and not the table. Everything between here and `class AcpiRomTests` decodes the
+# emitted AML (opcodes, operand widths, PkgLengths) and runs it against a synthetic QEMU legacy
+# fw_cfg port pair, which is what lets a stride error, a swapped operand or a wrong bound fail in
+# this file instead of in a guest. The decoder covers exactly the operators that function emits and
+# raises `_AmlError` on anything else: an opcode added to the generator without a decoder here is a
+# test failure, never a path that silently stops being checked. `iasl -d` is used as well on a
+# machine that has it (see the last test in AcpiRomTests); this decoder is the part that always
+# runs, because keeping `iasl` optional is a stated property of the generator.
+
+_MASK64 = (1 << 64) - 1
+_AML_TERM_LIMIT = 400_000  # a While that does not terminate is a table bug, not a test to wait for
+_AML_ACCESS_WIDTH = {0: 1, 1: 1, 2: 2, 3: 4, 4: 8}  # AnyAcc, ByteAcc, WordAcc, DWordAcc, QWordAcc
+_AML_ONE_OPERAND = {0x75: "inc", 0x87: "sizeof", 0x92: "lnot", 0xA4: "return"}
+_AML_VALUE_ONE = {0x87: "sizeof", 0x92: "lnot"}  # an AML predicate is a TermArg, so operators appear
+_AML_VALUE_TWO = {0x90: "land", 0x93: "lequal", 0x94: "lgreater", 0x95: "lless"}  # wherever one is due
+_AML_TWO_OPERAND = {0x90: "land", 0x93: "lequal", 0x94: "lgreater", 0x95: "lless"}
+_AML_THREE_OPERAND = {0x72: "add", 0x79: "shl"}
+
+
+class _AmlError(Exception):
+    """The table is not AML this decoder covers, or running it did not finish sanely."""
+
+
+class _AmlReturn(Exception):
+    """Carries the operand of a Return() out of a method body."""
+
+    def __init__(self, value) -> None:
+        super().__init__(repr(value))
+        self.value = value
+
+
+class _AmlDecoder:
+    """AML bytes -> term tuples. Package lengths are checked against the bytes, never trusted."""
+
+    def __init__(self, blob: bytes, start: int = 0, methods: "dict | None" = None) -> None:
+        self.blob = blob
+        self.pos = start
+        self.end = len(blob)
+        self.methods: "dict[str, int]" = {} if methods is None else methods
+
+    def _peek(self) -> int:
+        if self.pos >= self.end:
+            raise _AmlError("the package ended where an operand was due")
+        return self.blob[self.pos]
+
+    def _take(self, count: int) -> bytes:
+        if self.pos + count > self.end:
+            raise _AmlError(f"{count} byte(s) were due at {self.pos}, the package ends at {self.end}")
+        raw = self.blob[self.pos:self.pos + count]
+        self.pos += count
+        return raw
+
+    def _nameseg(self) -> str:
+        raw = self._take(4)
+        if not all(0x30 <= b <= 0x39 or 0x41 <= b <= 0x5A or b == 0x5F for b in raw):
+            raise _AmlError(f"not a NameSeg: {raw!r}")
+        return raw.decode("ascii")
+
+    def _pkg_length(self) -> int:
+        first = self._take(1)[0]
+        if first < 0x40:
+            return first
+        extra = first >> 6  # bits [7:6] of the first byte count the length bytes that follow
+        return (first & 0x0F) + sum(b << (4 + 8 * i) for i, b in enumerate(self._take(extra)))
+
+    def _package(self, read):
+        """Enter a package at its PkgLength, hand `read` the offset its payload must end at."""
+        at = self.pos
+        end = at + self._pkg_length()
+        if end <= self.pos or end > self.end:
+            raise _AmlError(f"PkgLength {end - at} at {at} does not fit its enclosing package")
+        saved, self.end = self.end, end
+        try:
+            out = read(end)
+        finally:
+            self.end = saved
+        if self.pos != end:
+            raise _AmlError(f"a term stopped at {self.pos} inside a package that ends at {end}")
+        return out
+
+    def _name(self) -> str:
+        if self._peek() != 0x5C:
+            return self._nameseg()
+        self.pos += 1
+        if self._peek() != 0x2F:
+            raise _AmlError("only a root-anchored name path (ParentPrefixCount 0, RootChar 0x2F) is covered")
+        self.pos += 1
+        return "\\" + ".".join(self._nameseg() for _ in range(self._take(1)[0]))
+
+    def _operand(self):
+        op = self._peek()
+        if op in (0x00, 0x01):  # Zero, One
+            self.pos += 1
+            return ("const", op)
+        if op in (0x0A, 0x0B, 0x0C, 0x0E):
+            self.pos += 1
+            width = {0x0A: 1, 0x0B: 2, 0x0C: 4, 0x0E: 8}[op]
+            return ("const", int.from_bytes(self._take(width), "little"))
+        if 0x60 <= op <= 0x67:
+            self.pos += 1
+            return ("local", op - 0x60)
+        if 0x68 <= op <= 0x6F:
+            self.pos += 1
+            return ("arg", op - 0x68)
+        if op == 0x11:
+            return self._buffer()
+        if op in _AML_VALUE_ONE:
+            self.pos += 1
+            return (_AML_VALUE_ONE[op], self._operand())
+        if op in _AML_VALUE_TWO:
+            self.pos += 1
+            return (_AML_VALUE_TWO[op], self._operand(), self._operand())
+        if op in (0x9E, 0x88):
+            return self._bit_op()
+        return self._reference()
+
+    def _reference(self, statement: bool = False):
+        # a Method declared earlier in the same Scope is a call with its argument count; anything else
+        # is a name reference. The table only ever calls a method after declaring it, so this resolves
+        # the same way ACPICA does at runtime instead of hard-coding the operand count anywhere.
+        name = self._name()
+        arity = self.methods.get(name)
+        if arity is None:
+            if statement:
+                raise _AmlError(f"{name} stands as a statement but is no Method declared before it")
+            return ("ref", name)
+        return ("call", name, [self._operand() for _ in range(arity)])
+
+    def _bit_op(self):
+        """Mid(source, index, length, bit offset) / Index(object, index, bit index)."""
+        op = self._take(1)[0]
+        kind = "mid" if op == 0x9E else "index"
+        head = [kind, self._operand(), self._operand()]
+        if kind == "mid":
+            head.append(self._operand())
+        if self._take(1)[0]:
+            raise _AmlError(f"{kind} with a non-zero bit offset is not covered by this decoder")
+        return tuple(head)
+
+    def _buffer(self):
+        self.pos += 1  # 0x11
+
+        def read(end):
+            size = self._operand()
+            if size[0] != "const":
+                raise _AmlError("a Buffer size must be an integer constant")
+            return ("buffer", size[1], self._take(end - self.pos))
+
+        return self._package(read)
+
+    def _terms(self):
+        out = []
+        while self.pos < self.end:
+            out.append(self._term())
+        return out
+
+    def _extended(self):
+        sub = self._take(1)[0]
+        if sub == 0x80:  # OperationRegion: the one term here with no PkgLength
+            name = self._nameseg()
+            space = self._take(1)[0]
+            address, length = self._operand(), self._operand()
+            if space != 0x01 or address[0] != "const" or length[0] != "const":
+                raise _AmlError("only a SystemIO region at a constant address and length is covered")
+            return ("opregion", name, address[1], length[1])
+        if sub == 0x81:  # Field
+
+            def read(end):
+                region = self._nameseg()
+                entries = []
+                access = self._take(1)[0]
+                while self.pos < end:
+                    entries.append((self._nameseg(), self._take(1)[0]))
+                return ("field", region, access, tuple(entries))
+
+            return self._package(read)
+        raise _AmlError(f"extended opcode 0x5B 0x{sub:02X} is not covered by this decoder")
+
+    def _term(self):
+        op = self._peek()
+        if op == 0x08:
+            self.pos += 1
+            return ("name", self._nameseg(), self._operand())
+        if op == 0x10:
+            self.pos += 1
+            return self._package(lambda end: ("scope", self._name(), self._terms()))
+        if op == 0x14:
+            self.pos += 1
+
+            def method(end):
+                name = self._nameseg()
+                flags = self._take(1)[0]
+                self.methods[name] = flags & 0x07  # declared before the body, which may call it
+                return ("method", name, flags & 0x07, bool(flags & 0x08), self._terms())
+
+            return self._package(method)
+        if op in (0xA0, 0xA2):
+            self.pos += 1
+            kind = "if" if op == 0xA0 else "while"
+            return self._package(lambda end: (kind, self._operand(), self._terms()))
+        if op == 0x5B:
+            self.pos += 1
+            return self._extended()
+        if op == 0x70:  # Store(source, target): AML puts the source operand first
+            self.pos += 1
+            return ("store", self._operand(), self._operand())
+        if op in _AML_ONE_OPERAND:
+            self.pos += 1
+            return (_AML_ONE_OPERAND[op], self._operand())
+        if op in _AML_TWO_OPERAND:
+            self.pos += 1
+            return (_AML_TWO_OPERAND[op], self._operand(), self._operand())
+        if op in _AML_THREE_OPERAND:
+            self.pos += 1
+            return (_AML_THREE_OPERAND[op], self._operand(), self._operand(), self._operand())
+        if op in (0x9E, 0x88):
+            return self._bit_op()
+        if op in (0x00, 0x01, 0x0A, 0x0B, 0x0C, 0x0E) or 0x60 <= op <= 0x6F:
+            raise _AmlError("a lone constant, Local or Arg is not a term")
+        return self._reference(statement=True)
+
+
+def aml_decode(table: bytes, header_length: int = 36):
+    """Decode an ACPI table: the standard header, then the terms that fill the rest of the bytes."""
+    decoder = _AmlDecoder(table, start=header_length)
+    scope = decoder._term()
+    if scope[0] != "scope":
+        raise _AmlError(f"the table body starts with {scope[0]!r}, not a Scope")
+    if decoder.pos != len(table):
+        raise _AmlError(f"{len(table) - decoder.pos} byte(s) are left over after the last term")
+    return scope
+
+
+def aml_declared(scope) -> dict:
+    """What a decoded Scope declares, so structure can be asserted on instead of on byte offsets."""
+    out = {"path": scope[1], "methods": {}, "names": [], "regions": {}, "fields": {}}
+    for node in scope[2]:
+        if node[0] == "method":
+            out["methods"][node[1]] = (node[2], node[3])  # arity, Serialized
+        elif node[0] == "name":
+            out["names"].append(node[1])
+        elif node[0] == "opregion":
+            out["regions"][node[1]] = (node[2], node[3])  # base address, length
+        elif node[0] == "field":
+            out["fields"].update({seg: (node[1], bits) for seg, bits in node[3]})
+    return out
+
+
+class _FwCfgPorts:
+    """QEMU's legacy fw_cfg interface as the table sees it: a 16-bit write to 0x510 selects an entry
+    and rewinds that entry's stream, and every read of 0x511 returns one byte and advances it."""
+
+    def __init__(self, files: "dict[int, bytes]") -> None:
+        self.files = {int(sel): bytes(data) for sel, data in files.items()}
+        self.selected: "list[int]" = []
+        self.offset = 0
+        self.reads = 0
+        self.overreads = 0  # reads past the selected entry: how a walk that drifts out of step shows up
+
+    def select(self, value: int) -> None:
+        self.selected.append(value & 0xFFFF)
+        self.offset = 0
+
+    def read_byte(self) -> int:
+        data = self.files.get(self.selected[-1], b"") if self.selected else b""
+        self.reads += 1
+        if self.offset >= len(data):
+            self.overreads += 1
+            return 0
+        value = data[self.offset]
+        self.offset += 1
+        return value
+
+
+class _AmlMachine:
+    """Runs a decoded table: namespace objects, per-call Locals/Args, and the two IO ports."""
+
+    def __init__(self, scope, ports: _FwCfgPorts) -> None:
+        if scope[0] != "scope":
+            raise _AmlError("the table body is not a Scope")
+        self.path = scope[1]
+        self.ports = ports
+        self.ints: "dict[str, int]" = {}
+        self.buffers: "dict[str, bytearray]" = {}
+        self.methods: "dict[str, tuple]" = {}
+        self.regions: "dict[str, int]" = {}
+        self.fields: "dict[str, tuple]" = {}
+        self.locals: "list" = [None] * 8
+        self.args: "list" = [None] * 7
+        self.steps = 0
+        for node in scope[2]:
+            self._declare(node)
+
+    def _declare(self, node) -> None:
+        kind = node[0]
+        if kind == "opregion":
+            self.regions[node[1]] = node[2]
+        elif kind == "field":
+            _k, region, access, entries = node
+            if access not in _AML_ACCESS_WIDTH:
+                raise _AmlError(f"unknown field access type {access}")
+            for name, bits in entries:
+                if bits != _AML_ACCESS_WIDTH[access] * 8:
+                    raise _AmlError(f"field {name} is {bits} bits behind a {access} access type")
+                self.fields[name] = (region, _AML_ACCESS_WIDTH[access])
+        elif kind == "name":
+            _k, seg, value = node
+            if value[0] == "const":
+                self.ints[seg] = value[1]
+            elif value[0] == "buffer":
+                self.buffers[seg] = self._new_buffer(value[1], value[2])
+            else:
+                raise _AmlError(f"a Name holding {value[0]!r} is not covered here")
+        elif kind == "method":
+            _k, seg, arity, serialized, body = node
+            self.methods[seg] = (arity, serialized, body)
+        else:
+            raise _AmlError(f"{kind!r} does not belong at the top level of a Scope")
+
+    @staticmethod
+    def _new_buffer(size: int, init: bytes) -> bytearray:
+        # ACPICA zero-fills whatever the initializer does not cover; more bytes than the size is an error
+        if len(init) > size:
+            raise _AmlError(f"a {len(init)}-byte initializer does not fit Buffer ({size})")
+        buf = bytearray(size)
+        buf[:len(init)] = init
+        return buf
+
+    def _tick(self) -> None:
+        self.steps += 1
+        if self.steps > _AML_TERM_LIMIT:
+            raise _AmlError(f"the table took more than {_AML_TERM_LIMIT} steps: a loop does not terminate")
+
+    @staticmethod
+    def _as_int(value) -> int:
+        if isinstance(value, int):
+            return value & _MASK64
+        if isinstance(value, (bytes, bytearray)) and 0 < len(value) <= 8:
+            return int.from_bytes(bytes(value), "little") & _MASK64
+        raise _AmlError(f"cannot use {type(value).__name__} where AML wants an integer")
+
+    def num(self, name: str) -> int:
+        if name not in self.ints:
+            raise _AmlError(f"{name} is not an integer object in the table")
+        return self.ints[name]
+
+    def buf(self, name: str) -> bytearray:
+        if name not in self.buffers:
+            raise _AmlError(f"{name} is not a Buffer object in the table")
+        return self.buffers[name]
+
+    def _field_io(self, name):
+        region, width = self.fields[name]
+        if region not in self.regions:
+            raise _AmlError(f"field {name} lives in the undeclared region {region!r}")
+        return self.regions[region], width
+
+    def _read_field(self, name) -> int:
+        address, width = self._field_io(name)
+        if address == 0x0511 and width == 1:
+            return self.ports.read_byte()
+        raise _AmlError(f"no synthetic device answers a {width}-byte read at IO 0x{address:03X}")
+
+    def _write_field(self, name, value) -> None:
+        address, width = self._field_io(name)
+        if address == 0x0510 and width == 2:
+            self.ports.select(self._as_int(value))
+            return
+        raise _AmlError(f"no synthetic device answers a {width}-byte write at IO 0x{address:03X}")
+
+    def _eval(self, node):
+        self._tick()
+        kind = node[0]
+        if kind == "const":
+            return node[1]
+        if kind == "local":
+            return self._read_slot(self.locals, node[1], f"Local{node[1]}")
+        if kind == "arg":
+            return self._read_slot(self.args, node[1], f"Arg{node[1]}")
+        if kind == "buffer":
+            return self._new_buffer(node[1], node[2])
+        if kind == "ref":
+            name = node[1]
+            if name in self.ints:
+                return self.ints[name]
+            if name in self.buffers:
+                return self.buffers[name]
+            if name in self.fields:
+                return self._read_field(name)
+            raise _AmlError(f"{name} is read but never declared")
+        if kind == "call":
+            return self.call(node[1], *(self._eval(operand) for operand in node[2]))
+        if kind == "mid":
+            source = self._eval(node[1])
+            if not isinstance(source, (bytes, bytearray)):
+                raise _AmlError("Mid() over an integer is not covered here")
+            at = self._as_int(self._eval(node[2]))
+            length = self._as_int(self._eval(node[3]))
+            return bytearray(source[at:at + length])
+        if kind == "index":  # only ever a destination in this table; reading an element is unused
+            raise _AmlError("Index() is not a value operand in this table")
+        if kind == "sizeof":
+            value = self._eval(node[1])
+            return len(value) if isinstance(value, (bytes, bytearray)) else 64
+        if kind == "lnot":
+            return int(self._as_int(self._eval(node[1])) == 0)
+        if kind == "land":
+            left = self._as_int(self._eval(node[1]))
+            return int(left != 0 and self._as_int(self._eval(node[2])) != 0)
+        if kind in _AML_TWO_OPERAND.values():
+            left, right = self._eval(node[1]), self._eval(node[2])
+            if isinstance(left, (bytes, bytearray)) or isinstance(right, (bytes, bytearray)):
+                if kind != "lequal":
+                    raise _AmlError("ordering two buffers is not covered here")
+                return int(bytes(left) == bytes(right))
+            left, right = self._as_int(left), self._as_int(right)
+            return int({"lequal": left == right, "lgreater": left > right, "lless": left < right}[kind])
+        raise _AmlError(f"{kind!r} is not an operator this machine evaluates")
+
+    @staticmethod
+    def _read_slot(slots, index, label):
+        value = slots[index]
+        if value is None:
+            raise _AmlError(f"{label} is read before anything was stored into it")
+        return value
+
+    def _assign(self, target, value) -> None:
+        kind = target[0]
+        if kind == "local":
+            self.locals[target[1]] = value
+        elif kind == "arg":
+            self.args[target[1]] = value
+        elif kind == "ref":
+            name = target[1]
+            if name in self.fields:
+                self._write_field(name, value)
+            elif name in self.ints:
+                self.ints[name] = self._as_int(value)
+            elif name in self.buffers:
+                raise _AmlError("storing over a whole Buffer object is not covered here")
+            else:
+                raise _AmlError(f"{name} is stored to but never declared")
+        elif kind == "index":
+            obj, at = self._eval(target[1]), self._as_int(self._eval(target[2]))
+            if not isinstance(obj, bytearray):
+                raise _AmlError("Index() as a destination needs a Buffer")
+            if at >= len(obj):
+                # ACPICA would drop the write; refusing turns a drifted stride into a failed test
+                raise _AmlError(f"Index() writes at {at}, past the end of a {len(obj)}-byte Buffer")
+            obj[at] = self._as_int(value) & 0xFF
+        else:
+            raise _AmlError(f"{kind!r} is not something a Store() can write to")
+
+    def _apply(self, node) -> None:
+        self._tick()
+        kind = node[0]
+        if kind == "store":
+            self._assign(node[2], self._eval(node[1]))
+        elif kind == "inc":
+            self._assign(node[1], self._as_int(self._eval(node[1])) + 1)
+        elif kind in _AML_THREE_OPERAND.values():
+            left = self._as_int(self._eval(node[1]))
+            right = self._as_int(self._eval(node[2]))
+            summed = (left + right) if kind == "add" else (left << min(right, 64))
+            self._assign(node[3], summed & _MASK64)  # AML integers wrap at 64 bits, they do not raise
+        elif kind == "return":
+            raise _AmlReturn(self._eval(node[1]))
+        elif kind == "if":
+            if self._as_int(self._eval(node[1])):
+                self._exec(node[2])
+        elif kind == "while":
+            while self._as_int(self._eval(node[1])):
+                self._exec(node[2])
+        elif kind == "call":
+            self.call(node[1], *(self._eval(operand) for operand in node[2]))
+        else:
+            self._eval(node)  # a bare reference term is evaluated and dropped, as ACPICA does
+
+    def _exec(self, terms) -> None:
+        for node in terms:
+            self._apply(node)
+
+    def call(self, name: str, *argv):
+        if name not in self.methods:
+            raise _AmlError(f"{name} is called but no Method of that name is declared")
+        arity, _serialized, body = self.methods[name]
+        if len(argv) != arity:
+            raise _AmlError(f"{name} is declared with {arity} argument(s) and called with {len(argv)}")
+        saved = self.locals, self.args
+        self.locals, self.args = [None] * 8, list(argv) + [None] * (7 - len(argv))
+        try:
+            self._exec(body)
+        except _AmlReturn as ret:
+            return ret.value
+        finally:
+            self.locals, self.args = saved
+        return 0  # a method that falls off the end returns Zero, as ACPICA does
+
+
+def aml_rom_guest(table: bytes, directory: bytes, files: "dict[int, bytes] | None" = None) -> _AmlMachine:
+    """Decode `table` and wire it to a synthetic fw_cfg: `directory` is what FW_CFG_FILE_DIR (0x19)
+    returns and `files` maps a selector to the bytes that entry serves."""
+    entries = {vfio.ACPI_ROM_DIR_SELECTOR: directory}
+    entries.update(files or {})
+    return _AmlMachine(aml_decode(table), _FwCfgPorts(entries))
+
+
 class AcpiRomTests(unittest.TestCase):
     """--acpi-rom: the guest ACPI name, the fw_cfg record layout, the generated table, the image checks."""
+
+    ROM_IMAGE = bytes((i * 31 + (i >> 8) * 7 + (i >> 16) * 13) & 0xFF for i in range(300))
+
+    def _rom_table(self, max_size: int = 4096) -> bytes:
+        """The table as it ships, with a small cache so the executed tests stay quick."""
+        return vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_", max_size=max_size)
 
     @staticmethod
     def _plan(*devices: str) -> list:
@@ -1236,7 +1752,10 @@ class AcpiRomTests(unittest.TestCase):
         return blob
 
     def _walk(self, blob: bytes, target: str):
-        """The AML walk replayed: records consumed in FW_CFG_FILE_FIELDS order, every field big-endian."""
+        """The AML walk replayed in Python: records consumed in FW_CFG_FILE_FIELDS order, every field
+        big-endian. This proves the record *layout* is what the kernel struct says; it is not evidence
+        about the table's behaviour, which is what the `test_the_executed_*` tests below get from running
+        the emitted AML itself over directories of the same shape."""
         count = int.from_bytes(blob[:4], "big")
         pos = 4
         for _ in range(min(count, vfio.ACPI_ROM_DIR_ENTRIES_MAX)):
@@ -1270,6 +1789,95 @@ class AcpiRomTests(unittest.TestCase):
         self.assertIsNone(self._walk(self._directory(entries), vfio.ACPI_ROM_FW_CFG_NAME))
         self.assertEqual(self._walk(self._directory(entries[:8] + [entries[-1]]), vfio.ACPI_ROM_FW_CFG_NAME),
                          (0x1234, 4096))  # the same entry, now inside the bound
+
+    # ---- the emitted bytes, decoded and executed: nothing below is a Python replay of the table
+    def test_the_emitted_table_decodes_as_aml(self) -> None:
+        declared = aml_declared(aml_decode(self._rom_table()))
+        self.assertEqual(declared["path"], "\\_SB_.PCI0.S08_.S00_")
+        self.assertEqual(  # NVLD is NonSerialized on purpose: the calling _ROM already holds a mutex
+            declared["methods"],
+            {"NVGB": (0, False), "NVSS": (1, True), "NVR2": (0, False), "NVR4": (0, False),
+             "NVLD": (0, False), "_ROM": (2, True)})
+        self.assertEqual(sorted(declared["names"]),
+                         ["NVCI", "NVFN", "NVIX", "NVNB", "NVRB", "NVST", "NVSX", "NVSZ"])
+        self.assertEqual(declared["regions"], {"NVCS": (0x0510, 2), "NVCD": (0x0511, 1)})
+        self.assertEqual(declared["fields"], {"NVSE": ("NVCS", 16), "NVBY": ("NVCD", 8)})
+
+    def test_a_table_that_is_not_wholly_aml_is_refused_by_the_decoder(self) -> None:
+        table = self._rom_table()
+        for broken, why in ((table + b"\x00", "a byte left after the last term"),
+                            (table[:-1], "a Scope whose PkgLength no longer fits the bytes"),
+                            (table[:36], "a table header with no body"),
+                            (table[:36] + b"\x10\x04", "a Scope that announces four payload bytes and has none")):
+            with self.subTest(case=why), self.assertRaises(_AmlError):
+                aml_decode(broken)
+
+    def test_the_executed_table_walks_the_directory_and_serves_the_slice_asked_for(self) -> None:
+        entries = [(0x0000, 1, "etc/boot-fail-wait"), (0x0001, 4096, "opt/other/file"),
+                   (0x1234, len(self.ROM_IMAGE), vfio.ACPI_ROM_FW_CFG_NAME), (0x0005, 64, "opt/nvdriver/other")]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries),
+                              {0x1234: self.ROM_IMAGE, 0x0001: b"\x00" * 4096})
+        self.assertEqual(guest.call("NVLD"), 1)  # 1 = loaded, and the image is in the AML buffer now
+        self.assertEqual((guest.num("NVSX"), guest.num("NVSZ"), guest.num("NVST")), (0x1234, 300, 1))
+        self.assertEqual(guest.num("NVIX"), 2)  # the matched record, counted from zero
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR, 0x1234])
+        self.assertEqual(guest.ports.overreads, 0)  # the walk stopped when it matched, and read in stride
+        self.assertEqual(bytes(guest.buf("NVRB"))[:300], self.ROM_IMAGE)  # the bytes landed where they belong
+        self.assertEqual(bytes(guest.call("_ROM", 0, 256)), self.ROM_IMAGE[:256])
+        self.assertEqual(bytes(guest.call("_ROM", 128, 172)), self.ROM_IMAGE[128:])
+        self.assertEqual(bytes(guest.call("_ROM", 299, 1)), self.ROM_IMAGE[299:])
+
+    def test_the_executed_bounds_answer_a_zero_length_buffer_rather_than_a_short_read(self) -> None:
+        entries = [(0x1234, len(self.ROM_IMAGE), vfio.ACPI_ROM_FW_CFG_NAME)]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: self.ROM_IMAGE})
+        for offset, length, why in ((0, vfio.ACPI_ROM_MAX_CHUNK + 1, "one byte over the chunk bound"),
+                                    (301, 1, "an offset past the end of the image"),
+                                    (299, 2, "an end past the end of the image"),
+                                    (0, 0, "a zero-length request")):
+            with self.subTest(case=why):
+                self.assertEqual(bytes(guest.call("_ROM", offset, length)), b"")
+        self.assertEqual(bytes(guest.call("_ROM", 0, 300)), self.ROM_IMAGE)  # the exact image still reads
+
+    def test_a_directory_without_the_entry_answers_empty_and_is_not_walked_again(self) -> None:
+        entries = [(0x0001, 4096, "opt/other/file"), (0x0005, 64, "opt/nvdriver/other")]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries))
+        self.assertEqual(guest.call("NVLD"), 2)  # 2 = no ROM, which is what a board without one reports
+        self.assertEqual(guest.num("NVST"), 2)
+        self.assertEqual(bytes(guest.call("_ROM", 0, 64)), b"")
+        self.assertEqual(bytes(guest.call("_ROM", 0, 64)), b"")
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR])  # the latch is remembered
+        self.assertEqual(guest.ports.overreads, 0)
+
+    def test_an_entry_larger_than_the_cache_is_refused_before_any_of_it_is_streamed(self) -> None:
+        big = 4097  # one byte past the cache this table was built with: serving it would mean truncating
+        entries = [(0x0001, 64, "opt/other/file"), (0x1234, big, vfio.ACPI_ROM_FW_CFG_NAME)]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: b"\xff" * big})
+        self.assertEqual(guest.call("NVLD"), 2)
+        self.assertEqual((guest.num("NVSZ"), guest.num("NVST")), (0, 2))
+        self.assertEqual(bytes(guest.call("_ROM", 0, 1024)), b"")
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR])  # the image stream is never opened
+        self.assertEqual(guest.ports.reads, 4 + 64 + 64)  # the count and two records: the size decides first
+
+    def test_the_executed_walk_drifts_with_a_short_record_stride(self) -> None:
+        # the stride bug this table was written against, run as AML: 62-byte records consumed 64 bytes at a
+        # time never line the name field up with NVFN, so the entry that is plainly there is not found
+        entries = [(0x0001, 4096, "opt/other/file"), (0x1234, 1024, vfio.ACPI_ROM_FW_CFG_NAME)]
+        drifted = aml_rom_guest(self._rom_table(), self._directory(entries, stride=62),
+                               {0x1234: b"\x00" * 1024})
+        self.assertEqual(drifted.call("NVLD"), 2)
+        self.assertEqual(drifted.num("NVSX"), 0xFFFF)
+        served = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: b"\x00" * 1024})
+        self.assertEqual(served.call("NVLD"), 1)  # the same bytes at the real stride do match
+        self.assertEqual((served.num("NVSX"), served.num("NVSZ")), (0x1234, 1024))
+
+    def test_the_executed_walk_stops_at_the_entry_bound(self) -> None:
+        entries = [(i, 8, f"opt/other/{i}") for i in range(vfio.ACPI_ROM_DIR_ENTRIES_MAX)]
+        entries.append((0x1234, len(self.ROM_IMAGE), vfio.ACPI_ROM_FW_CFG_NAME))
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: self.ROM_IMAGE})
+        self.assertEqual(guest.call("NVLD"), 2)  # the 257th record sits past the bound, so it is not read
+        self.assertEqual((guest.num("NVCI"), guest.num("NVSX")), (len(entries), 0xFFFF))
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR])
+        self.assertEqual(guest.ports.overreads, 0)  # bounded at 0x100 records instead of drifting on
 
     # ---- the table itself
     def test_the_generated_table_consumes_the_reserved_word(self) -> None:
@@ -1459,7 +2067,12 @@ class AcpiRomTests(unittest.TestCase):
                              "Field (NVCS, WordAcc, NoLock, Preserve)", "NVSE,   16", "NVBY,   8",
                              'Name (NVFN, Buffer (0x13)', '"opt/nvdriver/vbios"',
                              "Name (NVRB, Buffer (0x00040000)", "Method (_ROM, 2, Serialized)",
-                             "Method (NVLD, 0, NotSerialized)"):
+                             "Method (NVLD, 0, NotSerialized)",
+                             # the load path, so the disassembly covers the statements and not just the
+                             # declarations: the name field filled byte by byte, the image streamed into
+                             # the cache buffer, and the slice taken out of it
+                             "NVNB [Local5] = NVGB ()", "NVRB [Local1] = NVGB ()",
+                             "Local0 = Mid (NVRB, Arg0, Arg1)"):
                 self.assertIn(expected, dsl)
 
 

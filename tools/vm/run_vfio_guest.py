@@ -162,6 +162,20 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
                 subprocess.run(tools[src.suffix], stdin=in_f, stdout=out_f, check=True, timeout=30)
     return dst
 
+def rom_size_problem(size: int, *, max_size: Optional[int] = None, reject_empty: bool = False) -> Optional[str]:
+    """The one size policy a ROM image has to satisfy: not empty, where empty is refused, and no larger than
+    `max_size`. Returns the phrase to drop into the caller's own message, or None when the size is usable.
+    Only these two conditions are refused, so an image swapped inside both bounds is accepted: that is why
+    both callers report the digest of the bytes they actually got rather than a promise about the file."""
+
+    if reject_empty and size == 0:
+        return "is empty, there is no ROM image to serve"
+    if max_size is not None and size > max_size:
+        return (f"{size} bytes exceeds the {max_size}-byte guest _ROM cache; the image is refused "
+                "rather than truncated")
+    return None
+
+
 def stage_rom(src: str, dst: Path, label: str = "--romfile", *, max_size: Optional[int] = None,
               reject_empty: bool = False) -> str:
     """Copy the ROM file named by --romfile/--acpi-rom into the private run directory (one open, checked on the fd,
@@ -192,12 +206,7 @@ def stage_rom(src: str, dst: Path, label: str = "--romfile", *, max_size: Option
                 digest.update(chunk)
                 out_f.write(chunk)
                 size += len(chunk)
-        problem = None
-        if reject_empty and size == 0:
-            problem = "is empty, there is no ROM image to serve"
-        elif max_size is not None and size > max_size:
-            problem = (f"{size} bytes exceeds the {max_size}-byte guest _ROM cache; the image is refused "
-                       "rather than truncated")
+        problem = rom_size_problem(size, max_size=max_size, reject_empty=reject_empty)
         if problem:  # nothing published: no digest, and no half copy a later run could mistake for the image
             dst.unlink(missing_ok=True)
             raise ValueError(f"{label} {src}: {problem}")
@@ -2166,11 +2175,9 @@ def acpi_rom_refusal(path: str, *, label: str = "--acpi-rom",
         return f"{label} {path}: must be a regular file"
     if not os.access(path, os.R_OK):
         return f"{label} {path}: not readable"
-    if st.st_size == 0:
-        return f"{label} {path}: is empty, there is no ROM image to serve"
-    if st.st_size > max_size:
-        return (f"{label} {path}: {st.st_size} bytes exceeds the {max_size}-byte guest _ROM cache; "
-                "the image is refused rather than truncated")
+    problem = rom_size_problem(st.st_size, max_size=max_size, reject_empty=True)
+    if problem:
+        return f"{label} {path}: {problem}"
     return None
 
 
@@ -2193,7 +2200,14 @@ def build_acpi_rom_ssdt_aml(acpi_path: str, *, fw_cfg_name: str = ACPI_ROM_FW_CF
     `_ROM` reports a short read. Any failure
     (no such entry, empty entry, larger than the cache) leaves every read answering that way: the
     driver then behaves exactly as if `_ROM` did not exist, so this table cannot hang a guest or
-    feed it a truncated image. Generated in AML like build_pr3_ssdt_aml(), so `iasl` stays optional.
+    feed it a truncated image. The ports themselves are a single global pair shared with every other
+    fw_cfg consumer in the guest, so the table assumes nothing else touches 0x510/0x511 while `NVLD`
+    is streaming: `_ROM` is Serialized, which orders the driver's own calls but not a concurrent
+    fw_cfg sysfs reader or another AML user of those ports, and that is what the one-pass load into
+    an AML buffer is for - after it a read is a Mid() slice with no stream position left to lose.
+    Nothing here re-checks the bytes it serves: the driver's own ROM parser validates the image header
+    and checksums downstream, so a wrong image degrades to "no ROM" rather than to a half-parsed one.
+    Generated in AML like build_pr3_ssdt_aml(), so `iasl` stays optional.
     """
     name_bytes = fw_cfg_name.encode("ascii", "strict")
     name_field = dict(FW_CFG_FILE_FIELDS)["name"]
