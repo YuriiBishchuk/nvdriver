@@ -17,11 +17,18 @@
 //! route and `2504988 kHz` (nvidia-smi `2504 MHz`) on the cascaded route, both
 //! reproduced as vectors below. That capture is stock 580.196.07, not the
 //! AGENTS.md section 1 580.178.04 baseline; the decode depends only on the
-//! captured register words, which are driver-version independent, but no mobile
-//! GP107M (`10de:1c8c`) 580.178.04 register tuple has been captured yet, so
-//! GP107M hardware parity is still pending (the mobile board reads memory-source
-//! `0x1373f4 = 0`, i.e. no decodable route). The remaining GP10x chips
-//! (GP104/GP108) stay on the architecture seed until sampled.
+//! captured register words, which are driver-version independent. A mobile GP107M
+//! (`10de:1c8c`, subsystem `1025:1260`) tuple has since been captured bare metal
+//! under stock 580.178.04 (three rows in the tests below): it reads memory-source
+//! `0x1373f4 = 0x12` on the cascaded route at `3 504 000 kHz`, exactly matching
+//! contemporaneous nvidia-smi, and `0x1111` on the reference route at
+//! `405 000 kHz`; unbound in D3cold every word reads `0xffffffff` and the decoder
+//! refuses the sample. `0x1373f4 = 0` was never observed on this board, so the
+//! route-0 refusal is pinned only as a labelled-synthetic guard test. One of the
+//! three captured rows decodes to `2 504 988 kHz` while nvidia-smi reported
+//! 3504 MHz; its words are published untouched and that mismatch stays unresolved.
+//! The remaining GP10x chips (GP104/GP108) stay on the architecture seed until
+//! sampled.
 
 use super::legacy_hal::chip::ChipId;
 
@@ -519,6 +526,14 @@ mod tests {
     // arithmetic sensitivity is exercised here - but on this board's word it stays
     // an assumption, not an observation.
     //
+    // Cross-chip corroboration, deliberately NOT a relabel: the three words tagged
+    // [A] above have since been observed directly on a different GP107 board - the
+    // mobile GP107M `10de:1c8c` (subsystem `1025:1260`) bare metal under stock
+    // 580.178.04, vectors further below - at exactly the pinned values
+    // (`0x137320 = 0`, `0x132020 = 0x20030001`, `0x13202c = 0x300`). That is
+    // independent support for the assumptions, but this P620 fixture stays [A]:
+    // that capture never printed those three words.
+    //
     // The 46 reference-route samples are [O] register reads, so they are genuine
     // route-1 samples and not a mis-decode: `0x1373f4 = 0x1111` is the idle P8
     // selector word also carried by the P106-090 P8 vector above, and its low
@@ -538,6 +553,79 @@ mod tests {
         (REFERENCE_PLL_FRACTION, 0x1000_0006),
     ];
     const P620_STOCK_CASCADED: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3301),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x0161_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0901),
+    ];
+
+    // [O] GeForce GTX 1050 Ti Mobile (GP107M, `10de:1c8c`, subsystem `1025:1260`,
+    // VBIOS 86.07.4F.00.1D) under stock 580.178.04, captured on an Acer Aspire
+    // A715-72G - bare metal, not a VFIO guest, with the Intel UHD 630 driving the
+    // desktop (kernel 7.2.15-76070215-generic). The stock driver was bound at
+    // runtime (`/sys/module/nvidia/version` = 580.178.04) with no display on it
+    // (`nvidia-drm: Cannot find any crtc or sizes`), and the nine words were read
+    // through a read-only BAR0 mapping in live_mclk_state order, two passes per
+    // state bracketed by nvidia-smi, with the closing 0x1373f4 re-read matching the
+    // first. Nothing below was merged across rows or edited; each row is one set of
+    // words exactly as captured. Three rows are kept separate because they are three
+    // genuinely different register states, not three samples of one state.
+    //
+    // Row A (3 captures: stock-idle, stock-p0, stock-p0b at uptime 144296.86,
+    // 144302.14, 144307.27) is the parity row: the cascaded route decodes to
+    // 3 504 000 kHz against a contemporaneous nvidia-smi 3504 MHz (8 of 8 samples in
+    // the session), which is this board's maximum memory clock rather than an
+    // intermediate bin.
+    const GP107M_1C8C_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3601),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0xf25f_1009),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0c01),
+    ];
+
+    // Row B (4 captures: post-unload-t0/t3/t8/t15, bit-identical across 15.1 s) is
+    // NOT a parity row and is not presented as one. The rmmod in that session failed
+    // (`Module nvidia is in use by: nvidia_drm nvidia_modeset`, three nvidia* modules
+    // still resident, device still in D0), so this is the stock driver still bound
+    // after a CUDA burst, not a deep-idle snapshot with the driver off, and the
+    // nearest nvidia-smi sample ends about 7.6 s before the first capture. It is
+    // pinned anyway because the reference route with the 0x1111 selector word
+    // reproduces on a second GP107 board, and because the very same nvidia-smi
+    // invocation that reads 3504 MHz records 405 MHz as the session minimum (4
+    // samples, max 3504, min 405, avg 1831) - so 405 000 kHz is not this decoder
+    // inventing a state.
+    const GP107M_1C8C_STOCK_POSTCUDA: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_000f),
+        (MEMORY_PLL_CONTROL, 0x9801_0002),
+        (MEMORY_PLL_COEFF, 0x0001_0901),
+    ];
+
+    // Row C (1 capture: stock-idle-after at uptime 144310.35, 3.1 s after the last
+    // row-A capture) is a real MISMATCH, published untouched rather than reconciled:
+    // the cascaded route decodes to 2 504 988 kHz while every memory-clock sample in
+    // that session says 3504 MHz. Three words genuinely changed from row A in that
+    // window (0x132024, 0x132030, 0x132004), so either the board reprogrammed to a
+    // ~2505 MHz state or the decode does not track what nvidia-smi reports in it; we
+    // have not determined which, and we are not picking the convenient one. It is
+    // also bit-identical to the P620_STOCK_CASCADED fixture above, asserted below so
+    // neither row can drift without failing.
+    const GP107M_1C8C_STOCK_IDLE_AFTER: [(u32, u32); 9] = [
         (CRYSTAL_STRAP, 0x0040_0080),
         (MEMORY_SOURCE, 0x12),
         (REFERENCE_SOURCE, 0),
@@ -596,6 +684,113 @@ mod tests {
                 mclk_khz: 2_504_988,
             })
         );
+    }
+
+    #[test]
+    fn gp107m_1c8c_stock_p0_matches_nvidia_smi() {
+        // Reference PLL 27 000 -> 292 000 kHz, then the memory PLL multiplies by 12
+        // (coeff 0x00010c01: numerator 12, post-divider 1) -> 3 504 000 kHz, exactly
+        // the contemporaneous nvidia-smi reading on this board.
+        assert_eq!(sample(&GP107M_1C8C_STOCK_P0), Some(3_504_000));
+        assert_eq!(
+            state(&GP107M_1C8C_STOCK_P0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3601,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0xf25f_1009),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0c01),
+                crystal_khz: 27_000,
+                reference_khz: 292_000,
+                mclk_khz: 3_504_000,
+            })
+        );
+    }
+
+    #[test]
+    fn gp107m_1c8c_stock_postcuda_decodes_the_reference_route() {
+        // 405 000 kHz on route 1. Deliberately asserted without an nvidia-smi parity
+        // claim: this row is not a clean unloaded state (see its vector comment).
+        // The memory PLL words are carried because they were captured, but the
+        // reference route never reads them, so the state reports them as None.
+        assert_eq!(sample(&GP107M_1C8C_STOCK_POSTCUDA), Some(405_000));
+        assert_eq!(
+            state(&GP107M_1C8C_STOCK_POSTCUDA),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x1111,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0004_3b01,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_000f),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 405_000,
+                mclk_khz: 405_000,
+            })
+        );
+    }
+
+    #[test]
+    fn gp107m_1c8c_stock_idle_after_keeps_the_unresolved_mismatch() {
+        // This row decodes to 2 504 988 kHz while nvidia-smi said 3504 MHz. Pinning
+        // the mismatch means a future decode change that silently "fixes" this row
+        // fails here instead of hiding the discrepancy.
+        assert_eq!(sample(&GP107M_1C8C_STOCK_IDLE_AFTER), Some(2_504_988));
+        // The coincidence with the desktop P620 capture is a fact worth pinning: the
+        // nine words are identical, not merely similar.
+        assert_eq!(GP107M_1C8C_STOCK_IDLE_AFTER, P620_STOCK_CASCADED);
+    }
+
+    #[test]
+    fn gp107m_1c8c_rows_are_three_distinct_register_states() {
+        // Guards the claim in the vector comments: the rows differ, so keeping them
+        // separate is not duplication. Only 0x132024, 0x132030 and 0x132004 move
+        // between rows A and C; row B additionally moves the selector to route 1.
+        assert_ne!(GP107M_1C8C_STOCK_P0, GP107M_1C8C_STOCK_IDLE_AFTER);
+        assert_ne!(GP107M_1C8C_STOCK_P0, GP107M_1C8C_STOCK_POSTCUDA);
+        assert_ne!(GP107M_1C8C_STOCK_POSTCUDA, GP107M_1C8C_STOCK_IDLE_AFTER);
+    }
+
+    #[test]
+    fn synthetic_route_zero_refuses_decode() {
+        // SYNTHETIC, not a capture: route 0 was never observed on this GP107M board,
+        // which reads 0x12 and 0x1111 under stock 580.178.04 and 0xffffffff when
+        // unbound in D3cold. The guard is pinned because any selector outside
+        // {1, 2} returns no sample (line 113), and the reviewer asked for the
+        // 0 -> None case to be kept labelled as synthetic rather than implied.
+        let mut regs = GP107M_1C8C_STOCK_P0;
+        regs[1].1 = 0;
+        assert_eq!(sample(&regs), None);
+        assert_eq!(state(&regs), None);
+    }
+
+    #[test]
+    fn gp107m_1c8c_bus_error_reads_are_refused() {
+        // The unbound D3cold baseline of the same capture session: every word reads
+        // 0xffffffff, which is_bus_error rejects, so no sample is offered. Row D is
+        // published as a refusal, not as a decoded clock.
+        let regs: [(u32, u32); 9] = [
+            (CRYSTAL_STRAP, 0xffff_ffff),
+            (MEMORY_SOURCE, 0xffff_ffff),
+            (REFERENCE_SOURCE, 0xffff_ffff),
+            (REFERENCE_PLL_CONTROL, 0xffff_ffff),
+            (REFERENCE_PLL_COEFF, 0xffff_ffff),
+            (REFERENCE_PLL_MODE, 0xffff_ffff),
+            (REFERENCE_PLL_FRACTION, 0xffff_ffff),
+            (MEMORY_PLL_CONTROL, 0xffff_ffff),
+            (MEMORY_PLL_COEFF, 0xffff_ffff),
+        ];
+        assert_eq!(sample(&regs), None);
+        assert_eq!(state(&regs), None);
     }
 
     #[test]
