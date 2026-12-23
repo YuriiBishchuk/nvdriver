@@ -485,22 +485,49 @@ mod tests {
         );
     }
 
-    // [O] Quadro P620 (desktop GP107GL, `10de:1cb6`) read-only BAR0 capture from
-    // #332 issuecomment 7955698936, decoded with a Python port of live_mclk_state
-    // and cross-checked against nvidia-smi. The ~20 ms poll caught 888 of 934 stock
-    // samples on the cascaded route (nvidia-smi P0 `2504 MHz`) and 46 of 934
-    // momentarily parked on the reference route: their `0x1373f4` reads `0x1111`, the
-    // idle P8 selector word also carried by the P106-090 P8 vector above, whose
-    // low nibble selects `MemoryClockRoute::ReferencePll` (line 101). nvidia-smi
-    // publishes the committed P-state target on a <=1 Hz poll, so it kept showing
-    // 2504 MHz across those brief reference-route windows; the decoder faithfully
-    // reports the register content at read time, so the 405 MHz reads are genuine
-    // route-1 samples, not a mis-decode. Only the five words feeding pll_khz come
-    // from the capture; the enabled/locked + clean-source + fractional-mode control
-    // words (0x132020/0x137320/0x13202c) are not printed in the capture and are
-    // pinned here to the exact states the decoder guards require (lines 107/119/125)
-    // - the code path the capture demonstrably decoded through - so they gate the
-    // route but never enter the frequency arithmetic.
+    // Mixed evidence classes, tagged per word (AGENTS.md section 1 keeps [O]
+    // observed original behaviour strictly apart from [A] inferred values), from a
+    // Quadro P620 (desktop GP107GL, `10de:1cb6`) read-only BAR0 capture in #332
+    // issuecomment 7955698936, decoded with a Python port of live_mclk_state and
+    // cross-checked against nvidia-smi.
+    //
+    // [O] words the capture prints: crystal strap `0x101000 = 0x00400080` (27 MHz),
+    // and in its 888-of-934 stock row `0x1373f4 = 0x12`, `0x132024 = 0x00053301`,
+    // `0x132030 = 0x01610004`, `0x132000 = 0x98030001`, `0x132004 = 0x00010901`; in
+    // its 46-sample row `0x1373f4 = 0x1111`, `0x132024 = 0x00043b01`,
+    // `0x132030 = 0x10000006`, `0x132000 = 0x98010002`.
+    // [A] words the capture never prints: `0x137320`, `0x132020`, `0x13202c`. They
+    // are pinned to the exact states the decoder guards demand - clean source
+    // (`0x137320 = 0`, line 116), enabled+locked (`0x132020 = 0x20030001`, line 128)
+    // and fractional mode (`0x13202c = 0x300`, line 134) - which is the code path
+    // the capture demonstrably decoded through. `0x132000` is NOT one of them: the
+    // capture prints it for both rows, and only the cascaded vector needs it, as
+    // the gated (`0x132000 & 0x00020001`, line 151) but arithmetically inert memory
+    // PLL control word; the reference vector does not read it at all.
+    //
+    // Two of the three inferred words are arithmetically inert - `pll_khz` never
+    // sees `0x137320` or `0x132020`, so they can only change which branch runs.
+    // `0x13202c` is not: bit 0x100 decides whether `0x132030` is read at all (line
+    // 134), so the pinned `0x300` is itself an arithmetic assumption. Pin it to 0
+    // and the fraction drops out, giving 398250 kHz on the reference route
+    // (27000 * 59 / 4) and 2478600 kHz on the cascaded one, instead of 405000 and
+    // 2504988 (both measured by running this decoder on the pinned vectors). Nothing in the capture shows which mode the board was in; 0x300
+    // is assumed because the captured `0x132030` words carry a signed numerator in
+    // their upper half, which is only meaningful in fractional mode, and because
+    // 405 MHz is this VBIOS's own P8 memory entry. The same bit is what the
+    // `reference_pll_integer_mode` test pins on the GTX 750 Ti vector above, so the
+    // arithmetic sensitivity is exercised here - but on this board's word it stays
+    // an assumption, not an observation.
+    //
+    // The 46 reference-route samples are [O] register reads, so they are genuine
+    // route-1 samples and not a mis-decode: `0x1373f4 = 0x1111` is the idle P8
+    // selector word also carried by the P106-090 P8 vector above, and its low
+    // nibble selects `MemoryClockRoute::ReferencePll` (lines 110-111). Why
+    // nvidia-smi still showed 2504 MHz is a HYPOTHESIS, not stock-proven: that it
+    // publishes the committed P-state target on a <=1 Hz poll while the ~20 ms
+    // capture loop caught brief reference-route windows. No 580.x REA or hardware
+    // evidence backs the poll-rate claim, and the capture author records the same
+    // open question, so treat this explanation as unverified.
     const P620_STOCK_REFERENCE: [(u32, u32); 7] = [
         (CRYSTAL_STRAP, 0x0040_0080),
         (MEMORY_SOURCE, 0x1111),
