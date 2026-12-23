@@ -1,18 +1,27 @@
-//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP106 and GP102.
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP106, GP102 and GP107.
 //!
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
 //! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
 //! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
 //!
-//! GP106 and GP102 share that crystal/reference/memory PLL block: [O] on a
+//! GP106, GP102 and GP107 share that crystal/reference/memory PLL block: [O] on a
 //! P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock 580.196.07 the
 //! same registers decode to `nvidia-smi`'s idle P8 `405 MHz` and P0 `4006 MHz`
 //! memory reads, and on a Tesla P40 (`10de:1b38`, VBIOS `86.02.23.00.01`)
 //! under stock 580.178.04 to `405 MHz` in P8 and `3615 MHz` in P0 (vectors in
 //! the tests below; the P40 pair was sampled through a read-only BAR0 mapping
-//! and reported in #1186). The remaining GP10x chips (GP104/GP107/GP108) stay
-//! on the architecture seed until sampled.
+//! and reported in #1186). GP107 joins on the strength of a Quadro P620
+//! (`10de:1cb6`, desktop GP107GL) read-only BAR0 capture in #332 (issuecomment
+//! 7955698936): the same nine registers decode to `405000 kHz` on the reference
+//! route and `2504988 kHz` (nvidia-smi `2504 MHz`) on the cascaded route, both
+//! reproduced as vectors below. That capture is stock 580.196.07, not the
+//! AGENTS.md section 1 580.178.04 baseline; the decode depends only on the
+//! captured register words, which are driver-version independent, but no mobile
+//! GP107M (`10de:1c8c`) 580.178.04 register tuple has been captured yet, so
+//! GP107M hardware parity is still pending (the mobile board reads memory-source
+//! `0x1373f4 = 0`, i.e. no decodable route). The remaining GP10x chips
+//! (GP104/GP108) stay on the architecture seed until sampled.
 
 use super::legacy_hal::chip::ChipId;
 
@@ -476,8 +485,94 @@ mod tests {
         );
     }
 
+    // [O] Quadro P620 (desktop GP107GL, `10de:1cb6`) read-only BAR0 capture from
+    // #332 issuecomment 7955698936, decoded with a Python port of live_mclk_state
+    // and cross-checked against nvidia-smi. The ~20 ms poll caught 888 of 934 stock
+    // samples on the cascaded route (nvidia-smi P0 `2504 MHz`) and 46 of 934
+    // momentarily parked on the reference route: their `0x1373f4` reads `0x1111`, the
+    // idle P8 selector word also carried by the P106-090 P8 vector above, whose
+    // low nibble selects `MemoryClockRoute::ReferencePll` (line 101). nvidia-smi
+    // publishes the committed P-state target on a <=1 Hz poll, so it kept showing
+    // 2504 MHz across those brief reference-route windows; the decoder faithfully
+    // reports the register content at read time, so the 405 MHz reads are genuine
+    // route-1 samples, not a mis-decode. Only the five words feeding pll_khz come
+    // from the capture; the enabled/locked + clean-source + fractional-mode control
+    // words (0x132020/0x137320/0x13202c) are not printed in the capture and are
+    // pinned here to the exact states the decoder guards require (lines 107/119/125)
+    // - the code path the capture demonstrably decoded through - so they gate the
+    // route but never enter the frequency arithmetic.
+    const P620_STOCK_REFERENCE: [(u32, u32); 7] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0006),
+    ];
+    const P620_STOCK_CASCADED: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3301),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x0161_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0901),
+    ];
+
     #[test]
-    fn pll_readback_covers_gm10x_gp106_and_gp102_only() {
+    fn gp107_p620_reference_route_reports_405_mhz() {
+        assert_eq!(sample(&P620_STOCK_REFERENCE), Some(405_000));
+        assert_eq!(
+            state(&P620_STOCK_REFERENCE),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x1111,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0004_3b01,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_0006),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 405_000,
+                mclk_khz: 405_000,
+            })
+        );
+    }
+
+    #[test]
+    fn gp107_p620_cascaded_route_reports_2505_mhz() {
+        // Reference PLL 27 000 -> 278 332 kHz, then the memory PLL multiplies by 9
+        // (coeff 0x00010901: numerator 9, post-divider 1) -> 2 504 988 kHz,
+        // matching nvidia-smi's 2504 MHz on this board.
+        assert_eq!(sample(&P620_STOCK_CASCADED), Some(2_504_988));
+        assert_eq!(
+            state(&P620_STOCK_CASCADED),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3301,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x0161_0004),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0901),
+                crystal_khz: 27_000,
+                reference_khz: 278_332,
+                mclk_khz: 2_504_988,
+            })
+        );
+    }
+
+    #[test]
+    fn pll_readback_covers_gm10x_gp106_gp102_and_gp107() {
         for chip in [
             ChipId::Gm107,
             ChipId::Gm108,
