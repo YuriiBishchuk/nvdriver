@@ -1109,13 +1109,13 @@ class AcpiRomTests(unittest.TestCase):
         return ["qemu", "-machine", "q35,accel=kvm", *(x for d in devices for x in ("-device", d))]
 
     # ---- the ACPI path is read back from the device plan, so no laptop's topology is baked in
-    def test_the_path_names_the_port_slot_and_the_mirrored_function(self) -> None:
-        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1",
+    def test_the_path_names_the_port_address_and_the_mirrored_function(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0",
                          "vfio-pci,host=0000:01:00.0,bus=rp0,addr=0x00.0,rombar=0")
         self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S08_.S00_")
 
-    def test_the_path_moves_with_the_slot_instead_of_assuming_one(self) -> None:
-        cmd = self._plan("pcie-root-port,id=rp2,slot=4,chassis=4",
+    def test_the_path_moves_with_the_stated_address_instead_of_assuming_one(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp2,slot=4,chassis=4,bus=pcie.0,addr=04.0",
                          "vfio-pci,host=0000:01:00.0,bus=rp2,addr=0x00.0")
         self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S20_.S00_")
 
@@ -1123,13 +1123,13 @@ class AcpiRomTests(unittest.TestCase):
         # the host BDF is not the guest devfn: QEMU puts an unplaced device at the first free devfn, so
         # 0000:05:02.0 becomes S00_ in the guest while the host says S10_. A _ROM under a node that is not
         # there is simply never found, so the runner refuses to guess instead of shipping a dead table.
-        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1",
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0",
                          "vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0")
         with self.assertRaisesRegex(ValueError, "no addr="):
             vfio.guest_acpi_path(cmd, "0000:05:02.0")
 
-    def _rom_plan(self, bdf: str, **kw) -> list:
-        return vfio.build_qemu_cmd([bdf], ram_mb=4096, hole64_gb=32, root=Path("/repo"), extra_args=[],
+    def _rom_plan(self, *bdfs: str, **kw) -> list:
+        return vfio.build_qemu_cmd(list(bdfs), ram_mb=4096, hole64_gb=32, root=Path("/repo"), extra_args=[],
                                    vmlinuz=Path("/v"), initramfs=Path("/i"), rombar_off=True, **kw)
 
     def test_the_rom_plan_places_what_it_names(self) -> None:
@@ -1145,6 +1145,27 @@ class AcpiRomTests(unittest.TestCase):
         self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,multifunction=on,rombar=0", cmd)
         self.assertIn("vfio-pci,host=0000:05:02.1,bus=rp0,addr=0x00.1", cmd)
         self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_a_standalone_endpoint_is_pinned_to_guest_function_zero(self) -> None:
+        # a non-.0 host function passed alone must not be named at 0x00.1: standard PCI enumeration
+        # skips a slot with no function 0, so the node _ROM would name is one the guest never gets
+        cmd = self._rom_plan("0000:05:02.1", acpi_rom=True)
+        self.assertIn("vfio-pci,host=0000:05:02.1,bus=rp0,addr=0x00.0,rombar=0", cmd)
+        self.assertNotIn("addr=0x00.1", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.1"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_every_root_port_in_a_plan_gets_a_stated_address(self) -> None:
+        # the CLI keeps --acpi-rom to a single --bdf, so the multi-port shape is this branch with the
+        # virtual switch off: whichever port the plan adds, one that only slot= locates is not nameable
+        cmd = self._rom_plan("0000:05:02.0", "0000:06:00.0", acpi_rom=True, pcie_switch=False)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0", cmd)
+        self.assertIn("pcie-root-port,id=rp1,slot=2,chassis=2,bus=pcie.0,addr=02.0", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:06:00.0"), "\\_SB_.PCI0.S10_.S00_")
+        # without the pinning neither port is placed, so no device behind either can be named
+        unpinned = self._rom_plan("0000:05:02.0", "0000:06:00.0", pcie_switch=False)
+        self.assertNotIn("addr=", " ".join(x for x in unpinned if x.startswith("pcie-root-port")))
+        with self.assertRaisesRegex(ValueError, "has no addr="):
+            vfio.guest_acpi_path(unpinned, "0000:06:00.0")
 
     def test_a_plan_without_the_rom_table_leaves_the_placing_to_qemu(self) -> None:
         # the pinning belongs to --acpi-rom alone: nothing else's command line changes
@@ -1165,7 +1186,7 @@ class AcpiRomTests(unittest.TestCase):
         cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1", "x3130-upstream,id=sw_up,bus=rp0",
                          "xio3130-downstream,id=sw_dn0,bus=sw_up,slot=1,chassis=2",
                          "vfio-pci,host=0000:01:00.0,bus=sw_dn0")
-        with self.assertRaisesRegex(ValueError, "neither addr= nor slot="):
+        with self.assertRaisesRegex(ValueError, "has no addr="):
             vfio.guest_acpi_path(cmd, "0000:01:00.0")
 
     def test_an_unknown_device_or_bus_is_refused(self) -> None:
@@ -1185,12 +1206,14 @@ class AcpiRomTests(unittest.TestCase):
         self.assertEqual(vfio._qemu_opts("vfio-pci,host=0000:01:00.0,romfile=/a,,b/c"),
                          {"host": "0000:01:00.0", "romfile": "/a,b/c"})
 
-    def test_devfn_comes_from_addr_then_slot_and_never_from_a_guess(self) -> None:
+    def test_devfn_comes_from_addr_and_never_from_a_slot_guess(self) -> None:
         self.assertEqual(vfio._qemu_devfn({"addr": "0x00.1"}), 0x01)
-        self.assertEqual(vfio._qemu_devfn({"slot": "4"}), 0x20)
         self.assertEqual(vfio._qemu_devfn({"slot": "4", "addr": "0x01.0"}), 0x08)  # addr wins
+        # slot= on a bridge is the physical slot the hotplug and ACPI machinery report, not where the
+        # bridge sits on its parent bus, so it must never be read back as a devfn
+        self.assertIsNone(vfio._qemu_devfn({"slot": "4"}))
         self.assertIsNone(vfio._qemu_devfn({}))  # nothing fixes it: the caller refuses rather than assumes
-        for opts in ({"addr": "zz"}, {"addr": "0x20.0"}, {"slot": "x"}):
+        for opts in ({"addr": "zz"}, {"addr": "0x20.0"}):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 vfio._qemu_devfn(opts)
 
@@ -1344,6 +1367,23 @@ class AcpiRomTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "is empty"):
                 vfio.stage_rom(str(empty), root / "empty.bin.staged", label="--acpi-rom",
                                max_size=vfio.ACPI_ROM_MAX_SIZE, reject_empty=True)
+
+    def test_stage_rom_digests_the_bytes_it_staged_after_an_in_place_swap(self) -> None:
+        # the re-check is a size/emptiness check, not an identity check: an image swapped for another one
+        # inside both bounds is staged, and the guarantee the caller gets is only that the published
+        # digest is the digest of the bytes QEMU is handed
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "image.bin"
+            src.write_bytes(b"\x55\xaa" * 64)
+            self.assertIsNone(vfio.acpi_rom_refusal(str(src)))  # preflight sees the original
+            src.write_bytes(b"\xaa\x55" * 64)                   # swapped since, same size, still non-empty
+            staged = root / "staged.bin"
+            digest = vfio.stage_rom(str(src), staged, label="--acpi-rom",
+                                    max_size=vfio.ACPI_ROM_MAX_SIZE, reject_empty=True)
+            self.assertEqual(digest, hashlib.sha256(b"\xaa\x55" * 64).hexdigest())
+            self.assertEqual(staged.read_bytes(), src.read_bytes())
+            self.assertNotEqual(digest, hashlib.sha256(b"\x55\xaa" * 64).hexdigest())
 
     def test_stage_rom_reads_no_more_than_the_limit_allows(self) -> None:
         real_fdopen = vfio.os.fdopen
