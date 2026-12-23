@@ -535,6 +535,10 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
         acpi, acpi_hash = cfg.get("acpi_rom"), cfg.get("acpi_rom_sha256")
         if "acpi_rom" not in cfg and "acpi_rom_sha256" not in cfg:
             pass  # an older runner: no ACPI ROM was served, and the option it would have come from did not exist
+        elif ("acpi_rom" in cfg) != ("acpi_rom_sha256" in cfg):
+            # outside the legacy both-absent case both halves must be present: an image flag written without
+            # its digest (or a digest without the flag) is exactly the doubt this pair check exists to catch
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "only one half of the acpi_rom/acpi_rom_sha256 pair is recorded"})
         elif type(acpi) is not bool:
             out.append({"field": f"config.acpi_rom.{arm}", "problem": "the report does not say whether an ACPI ROM was served"})
         elif acpi and not (isinstance(acpi_hash, str) and re.fullmatch(r"[0-9a-f]{64}", acpi_hash)):

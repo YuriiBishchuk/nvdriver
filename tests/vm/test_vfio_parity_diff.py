@@ -1760,6 +1760,18 @@ class LastRoundTests(unittest.TestCase):
                     {**_CFG, "acpi_rom": None, "acpi_rom_sha256": "a" * 64}):
             self.assertTrue(vdiff.config_problems(rep(cfg), rep(cfg)), cfg)
 
+    def test_a_half_recorded_acpi_rom_pair_is_refused(self) -> None:
+        # outside the legacy both-absent case both halves must be recorded: "acpi_rom": false with no
+        # acpi_rom_sha256 (and the reverse) is the half-recorded pair; the runner's false/null and a
+        # true/digest pair, and the all-absent legacy report, stay comparable
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        for cfg in ({**_CFG, "acpi_rom": False}, {**_CFG, "acpi_rom": True},
+                    {**_CFG, "acpi_rom_sha256": None}, {**_CFG, "acpi_rom_sha256": "a" * 64}):
+            self.assertTrue(vdiff.config_problems(rep(cfg), rep(cfg)), cfg)
+        for cfg in ({**_CFG, "acpi_rom": False, "acpi_rom_sha256": None},
+                    {**_CFG, "acpi_rom": True, "acpi_rom_sha256": "a" * 64}, dict(_CFG)):
+            self.assertEqual(vdiff.config_problems(rep(cfg), rep(cfg)), [], cfg)
+
     def test_a_legacy_pair_stays_comparable_with_a_recorded_no_rom(self) -> None:
         # the arms of a comparison can come from different runner versions: an absent ACPI ROM pair and the
         # false/null the current runner writes describe one experiment and must not read as a mismatch,
