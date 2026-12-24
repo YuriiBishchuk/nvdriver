@@ -122,11 +122,25 @@ pub fn initialize_locked_for_chip<I: Io>(
     selection: &Selection,
     boot0: u32,
 ) -> Result<ExecutedStatus, NvStatus> {
-    let programming = match ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff) {
-        Some(ArchFamily::Pascal) => TimeProgramming::Gm107,
-        _ => TimeProgramming::Gv100,
+    let programming = if uses_direct_time_seed(boot0) {
+        TimeProgramming::Gm107
+    } else {
+        TimeProgramming::Gv100
     };
     initialize_locked_with(io, state, selection, programming)
+}
+
+/// Single source of truth for "this `PMC_BOOT_0` seeds PTIMER directly" (the pre-Volta GM107
+/// `write_time` path, no `NV_PTIMER_TIME_CTRL` read). Both the HAL dispatch above and the legacy
+/// cold-post gate in `run_gp104_devinit` call this so the two cannot drift (`AGENTS.md` §4). Only
+/// the Pascal family qualifies; every other or undecodable family, including a failed/poison
+/// `PMC_BOOT_0` read, returns `false` and leaves the timer sequence untouched. See
+/// [`initialize_locked_for_chip`] for the GP107M golden rationale.
+pub fn uses_direct_time_seed(boot0: u32) -> bool {
+    matches!(
+        ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff),
+        Some(ArchFamily::Pascal)
+    )
 }
 
 fn initialize_locked_with<I: Io>(

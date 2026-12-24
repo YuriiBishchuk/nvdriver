@@ -807,12 +807,11 @@ fn run_gp104_devinit(
     // helper (no 0x9430 read); any other/unknown arch or a failed boot0 read leaves the sequence
     // untouched, so this cannot regress non-Pascal boards. The `544d0001` note makes it observable:
     // value 0x00000000 == a clean seed, 0x8000xxxx == an error.
-    let pascal_boot0 = io.guard.read(0x0).ok().filter(|boot0| {
-        matches!(
-            nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(((*boot0) >> 20) & 0x1ff),
-            Some(nv_rs_core::gpu::chip_arch::ArchFamily::Pascal)
-        )
-    });
+    let pascal_boot0 = io
+        .guard
+        .read(0x0)
+        .ok()
+        .filter(|boot0| timer_init::uses_direct_time_seed(*boot0));
     if let Some(boot0) = pascal_boot0 {
         // Cold POST: the timer object is freshly constructed (busy 0, not started), so a fresh
         // selection reaches `write_time` exactly as stock seeds a not-yet-posted board.
@@ -836,6 +835,9 @@ fn run_gp104_devinit(
             Ok(status) => status.0,
             Err(status) => 0x8000_0000 | status.0,
         };
+        // SAFETY: `pci` is the token of the locked live GPU lease held by `guard` for the whole
+        // of `run_gp104_devinit`; `nv_rs_bringup_note` is a fire-and-forget dmesg log against that
+        // still-valid device (same invariant as the other `nv_rs_bringup_note` calls in this fn).
         unsafe { nv_rs_bringup_note(pci, NOTE_TIMER_INIT, value) };
     }
     let result = acr_unload::gp104_devinit_on_pmu(

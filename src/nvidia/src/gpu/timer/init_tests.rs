@@ -275,3 +275,19 @@ fn volta_boot0_still_reads_control_before_seeding() {
     assert!(!state.started_251c());
     assert_eq!(state.busy(), 0);
 }
+
+// The shared gate predicate is the single source of truth for both the legacy cold-post seed
+// (`run_gp104_devinit`) and the HAL dispatch above (`AGENTS.md` §4). Only Pascal seeds directly;
+// a non-Pascal or an undecodable / poison `PMC_BOOT_0` read must be rejected so the cold-post
+// path leaves the timer untouched (no seed, no `544d0001` note).
+#[test]
+fn uses_direct_time_seed_is_pascal_only_and_rejects_unknown_boot0() {
+    // Pascal range endpoints and the GP107M value (0x137) all seed directly.
+    assert!(uses_direct_time_seed(0x1300_0000));
+    assert!(uses_direct_time_seed(0x1370_0000));
+    assert!(uses_direct_time_seed(0x13f0_0000));
+    // Volta (0x140), an all-zero read, and the 0xbad00200 PRI fault are not Pascal.
+    assert!(!uses_direct_time_seed(0x1400_0000));
+    assert!(!uses_direct_time_seed(0x0000_0000));
+    assert!(!uses_direct_time_seed(0xbad0_0200));
+}
