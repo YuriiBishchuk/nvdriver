@@ -3483,10 +3483,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
-        && try_gp107_signed_runtime(lease, profile)?
-    {
-        return Ok(());
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        // Cold-POST ordering: on a cold board LOCAL_MEMORY_RANGE (0x100ce0)
+        // reads 0 and only master's devinit cold-POST below programs it, so
+        // attempt the signed runtime only once it is live; otherwise fall
+        // through and let gp104_runtime_vram run cold-POST first. This guard
+        // is dropped before try_gp107_signed_runtime re-locks register I/O.
+        let local_mem = unsafe { lease.lock_register_io() }
+            .ok()
+            .and_then(|mut guard| guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE).ok())
+            .unwrap_or(u32::MAX);
+        if local_mem != 0
+            && local_mem != u32::MAX
+            && local_mem >> 20 != 0xbad
+            && try_gp107_signed_runtime(lease, profile)?
+        {
+            return Ok(());
+        }
     }
 
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
