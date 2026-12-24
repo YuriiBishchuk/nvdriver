@@ -1,7 +1,7 @@
 //! Proprietary580 PF time programming and StateInitLocked. Static timer
 //! vtable+168 is _nv059663rm. HAL+190 selects _nv059661rm on GV100 and
 //! _nv059660rm on GM107. StateLoad and event restoration are separate stages.
-use super::{super::registers::RegisterIo, ExecutedStatus};
+use super::{super::chip_arch::ArchFamily, super::registers::RegisterIo, ExecutedStatus};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 
@@ -102,6 +102,31 @@ pub fn gm107_initialize_locked<I: Io>(
     selection: &Selection,
 ) -> Result<ExecutedStatus, NvStatus> {
     initialize_locked_with(io, state, selection, TimeProgramming::Gm107)
+}
+
+/// _nv059663rm, routed by the `PMC_BOOT_0` chip family.
+///
+/// Golden `mmiotrace` of the stock 580.178.04 driver on GP107M reads
+/// `NV_PTIMER_TIME_CTRL` (`0x9430`) zero times and seeds `TIME_HI` then `TIME_LO`
+/// directly just before devinit - the pre-Volta (GM107) timer HAL. On GP107M the
+/// `0x9430` read instead returns the `0xbad00200` PRI decode fault, so the GV100
+/// `program_time` bails with `NV_ERR_TIMEOUT` (`0x6b`) and leaves PTIMER unseeded
+/// (Blocker #3). Only the Pascal family is rerouted onto the direct `write_time`
+/// path. Volta - `initialize_locked`'s HAL - and every other or unknown family
+/// are unchanged, so this cannot regress GV100+. Kepler and Maxwell keep the
+/// existing behavior until each contour has its own golden capture proving the
+/// same routing; the entry is intentionally conservative.
+pub fn initialize_locked_for_chip<I: Io>(
+    io: &mut I,
+    state: &mut InitState,
+    selection: &Selection,
+    boot0: u32,
+) -> Result<ExecutedStatus, NvStatus> {
+    let programming = match ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff) {
+        Some(ArchFamily::Pascal) => TimeProgramming::Gm107,
+        _ => TimeProgramming::Gv100,
+    };
+    initialize_locked_with(io, state, selection, programming)
 }
 
 fn initialize_locked_with<I: Io>(
