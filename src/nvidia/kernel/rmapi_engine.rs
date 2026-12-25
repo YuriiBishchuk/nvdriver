@@ -8156,11 +8156,55 @@ impl LiveEngine {
         self.wr32(0x13_9064 + off, 0x7_ffff);
     }
 
+    /// The aperture a TLB invalidate for `pdb_phys` must claim.
+    ///
+    /// A root comes from two sources and both know its aperture: the engine allocates its own
+    /// directory out of the downward VRAM window (`ensure_rm_default_pdb`, which
+    /// `prepare_space_map` falls back to whenever the caller passes no explicit root), while UVM
+    /// hands in a directory whose aperture its caller states when it registers it
+    /// (`uvm_set_registered_page_directory`). The number alone cannot tell them apart: on a 2-4 GiB
+    /// Maxwell/Pascal board `legacy_vram_window` puts `vram_floor` at 0xe000_0000 and the allocator
+    /// cursor at 0xfd00_0000, so a host `DMA32`/`SystemCoherent` directory shares the whole allocator
+    /// range with video memory. Guessing from the address then claims the video aperture for a host
+    /// root, `0x100cb8` goes out with bit 1 clear, and the invalidate leaves the host-side walk it
+    /// was meant to flush in place. Bare metal showed it on GP107M: every root there whose registration
+    /// stated the host aperture (0xfff2e000, 0xfff4e000, 0xfffed000) was claimed video memory. Ask what
+    /// was recorded instead; a root with no record and no match against the values the engine programs
+    /// itself gets the host aperture, which is the only one left for it.
     fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
         let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
-            && pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+            && self.tlb_root_is_vidmem(pdb_phys);
         UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
+    }
+
+    /// `true` when the invalidate for `pdb_phys` must claim the video-memory aperture.
+    fn tlb_root_is_vidmem(&self, pdb_phys: u64) -> bool {
+        if pdb_phys == 0 {
+            return false;
+        }
+        // A root UVM registered carries the aperture its caller stated. Both apertures reach the
+        // allocator range on a 2-4 GiB board, so that statement is the only witness able to
+        // separate them and it outranks everything below.
+        if let Some(root) = self
+            .external_pd_roots
+            .as_slice()
+            .iter()
+            .map(|entry| entry.root)
+            .chain(
+                self.unresolved_pd_migrations
+                    .as_slice()
+                    .iter()
+                    .flat_map(|entry| [entry.old, entry.new]),
+            )
+            .find(|root| root.phys == pdb_phys)
+        {
+            return root.vidmem;
+        }
+        // Anything else is video memory only if this engine built it: its default root, or the
+        // `vram_floor` sentinel `deactivate()` invalidates when no default root exists yet.
+        // `prepared_map_pdb` is deliberately absent - it mirrors the caller's root, which is
+        // either one of these two or a registered external directory.
+        pdb_phys == self.rm_default_pdb || (self.vram_floor != 0 && pdb_phys == self.vram_floor)
     }
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
@@ -20424,6 +20468,93 @@ mod tests {
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
         assert_eq!(eng.flush_tlb_checked(pdb), Ok(()));
         assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (3, 2));
+    }
+
+    /// The aperture a TLB invalidate claims decides which page-table walk it flushes. Deriving it
+    /// from the root address is wrong on every board whose internal VRAM window falls inside the
+    /// host's `DMA32` zone: a 4 GiB GP107M puts `vram_floor` at 0xe000_0000 and the allocator cursor at
+    /// 0xfd00_0000, so `[vram_floor, vram_floor + 512 MiB)` covers the host range *and* the engine's
+    /// own window, and it reported the `SystemCoherent` roots observed on bare metal (0xfff2e000,
+    /// 0xfff4e000, 0xfffed000) as video memory - `0x100cb8` went out with bit 1 clear, so the invalidate
+    /// never touched the walk the fault afterwards read.
+    #[test]
+    fn tlb_root_uses_the_recorded_aperture_for_a_dma32_sysmem_root() {
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        assert_eq!(floor, 0xe000_0000, "fixture: a 4 GiB board puts vram_floor here");
+        assert_eq!(cursor, 0xfd00_0000, "fixture: a 4 GiB board reserves 48 MiB at the top");
+        // One observed root sits inside the engine's own allocator range, where no address
+        // test can tell a host directory from a video one.
+        assert!(0xf1ff_e000 >= floor && 0xf1ff_e000 < cursor, "fixture: allocator-window root");
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+
+        // Every root fell inside the removed heuristic window, so each one proved the same thing:
+        // the address cannot say which aperture it belongs to, only the record of its owner can.
+        for phys in [0xfff2_e000, 0xfff4_e000, 0xfffe_d000, 0xf1ff_e000] {
+            assert!(
+                phys >= floor && phys < floor.saturating_add(512 * 1024 * 1024),
+                "fixture: {phys:#x} sat inside the removed heuristic window",
+            );
+            assert!(!eng.tlb_root(phys).vidmem, "unrecorded host root {phys:#x}");
+            eng.external_pd_roots
+                .push(ExternalPdRoot {
+                    va_space: 1,
+                    root: system_root(phys),
+                    abandoned: false,
+                })
+                .expect("recorded host root");
+            assert!(!eng.tlb_root(phys).vidmem, "recorded host root {phys:#x}");
+            eng.external_pd_roots.retain_unordered(|_| false);
+        }
+
+        // The directory the engine allocated keeps the video aperture while it is the tracked
+        // default root, and an in-window number nobody allocated is a host directory.
+        let vram_pdb = 0xfc00_0000;
+        assert!(vram_pdb >= floor && vram_pdb < cursor, "fixture: vram_pdb is engine VRAM");
+        eng.rm_default_pdb = vram_pdb;
+        assert!(eng.tlb_root(vram_pdb).vidmem, "RM default root");
+        eng.rm_default_pdb = 0;
+        assert!(!eng.tlb_root(vram_pdb).vidmem, "in-window number nobody allocated is host");
+
+        // The record outranks the window in both directions: a video root below `vram_floor`,
+        // where the removed heuristic claimed host, is still flushed as video memory.
+        let low_video = 0x0800_0000;
+        assert!(low_video < floor, "fixture: low_video is below vram_floor");
+        eng.external_pd_roots
+            .push(ExternalPdRoot {
+                va_space: 2,
+                root: video_root(low_video),
+                abandoned: false,
+            })
+            .expect("recorded video root");
+        assert!(eng.tlb_root(low_video).vidmem, "recorded video root below the window");
+        eng.external_pd_roots.retain_unordered(|_| false);
+
+        // `deactivate()` invalidates the `vram_floor` sentinel when no default root exists yet.
+        assert!(eng.tlb_root(floor).vidmem, "deactivate() invalidates at vram_floor");
+
+        // A migration record states the aperture of both of its roots.
+        let old = video_root(vram_pdb);
+        let new = system_root(0xfff4_e000);
+        eng.unresolved_pd_migrations
+            .push(UnresolvedPdMigration {
+                va_space: 7,
+                old,
+                new,
+                copy_pde3_src: None,
+                recovery_pde3: 0,
+                restore_new_pde3: None,
+                abandoned: true,
+            })
+            .expect("recorded migration");
+        assert!(eng.tlb_root(vram_pdb).vidmem, "video side of the migration");
+        assert!(!eng.tlb_root(0xfff4_e000).vidmem, "host side of the migration");
+        assert!(!eng.tlb_root(0).vidmem, "no root programmed is never video");
+        eng.clear_and_free();
     }
 
     #[test]
