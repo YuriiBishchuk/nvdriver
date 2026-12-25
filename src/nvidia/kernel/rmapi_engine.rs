@@ -1131,6 +1131,17 @@ struct FailedPteRestore {
     state: PteRecoveryState,
 }
 
+/// The invalidation debt that existed before a default-space map ran. `confirm_default_space_aperture`
+/// restates only records this map created, so a pre-existing debt at the same number (a colliding
+/// registered host root) keeps the aperture its own owner stated. The map path only appends to
+/// `failed_pte_restores`, so its length is a sound ownership watermark for the new records.
+#[derive(Clone, Copy)]
+struct DefaultSpaceDebtBefore {
+    failed_pte_restores_len: usize,
+    pending_unmap_invalidation: bool,
+    pending_unmap_invalidation_pdb: u64,
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PteRecoveryState {
@@ -4327,6 +4338,7 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
+        let before = self.default_space_debt_before();
         let st = self.map_sysmem_in_pdb_full(
             pde3,
             va_base,
@@ -4340,7 +4352,7 @@ impl LiveEngine {
         );
         // `pde3` is the root this engine just ensured, so its aperture is known here and cannot be
         // looked up from the number.
-        let st = self.confirm_default_space_aperture(true, pde3, st);
+        let st = self.confirm_default_space_aperture(true, pde3, st, before);
         if st == status::OK {
             Ok(())
         } else {
@@ -5333,6 +5345,7 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
+        let before = self.default_space_debt_before();
         let st = self.map_vram_in_pdb_full(
             pde3,
             va_base,
@@ -5344,7 +5357,7 @@ impl LiveEngine {
             restore_sparse,
         );
         // Same as the sysmem default-space map: the number came out of this engine's own window.
-        let st = self.confirm_default_space_aperture(true, pde3, st);
+        let st = self.confirm_default_space_aperture(true, pde3, st, before);
         if st == status::OK {
             Ok(())
         } else {
@@ -5373,8 +5386,9 @@ impl LiveEngine {
         let Some(pde3) = self.ensure_rm_default_pdb() else {
             return status::NO_MEMORY;
         };
+        let before = self.default_space_debt_before();
         let st = self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind);
-        self.confirm_default_space_aperture(true, pde3, st)
+        self.confirm_default_space_aperture(true, pde3, st, before)
     }
 
     /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
@@ -8317,6 +8331,16 @@ impl LiveEngine {
         pdb_phys == self.rm_default_pdb || (self.vram_floor != 0 && pdb_phys == self.vram_floor)
     }
 
+    /// Snapshots the invalidation debt before a default-space map runs, so the confirmation that
+    /// follows can tell this map's new records from a pre-existing colliding root's debt.
+    fn default_space_debt_before(&self) -> DefaultSpaceDebtBefore {
+        DefaultSpaceDebtBefore {
+            failed_pte_restores_len: self.failed_pte_restores.len(),
+            pending_unmap_invalidation: self.pending_unmap_invalidation,
+            pending_unmap_invalidation_pdb: self.pending_unmap_invalidation_pdb,
+        }
+    }
+
     /// Confirms the aperture a map of the engine's own default VA space just flushed with.
     ///
     /// Every map helper reaches the MMU through `flush_tlb_checked`, which asks `tlb_root`, and a root
@@ -8335,6 +8359,7 @@ impl LiveEngine {
         default_space: bool,
         pde3: u64,
         map_status: NvStatus,
+        before: DefaultSpaceDebtBefore,
     ) -> NvStatus {
         if !default_space || !self.is_default_pdb(pde3) {
             return map_status;
@@ -8345,12 +8370,29 @@ impl LiveEngine {
             // aperture agrees on host, so its invalidation sequence stays byte-identical.
             return map_status;
         }
-        for restore in self.failed_pte_restores.as_mut_slice().iter_mut() {
+        // Restate only debt this map created. The map path appends to `failed_pte_restores`, so
+        // everything before the watermark belongs to an earlier operation (possibly a colliding
+        // registered host root) and must keep the aperture it was recorded with. An early-failing
+        // map appended nothing, so a pre-existing debt at this number is left untouched.
+        for restore in self
+            .failed_pte_restores
+            .as_mut_slice()
+            .iter_mut()
+            .skip(before.failed_pte_restores_len)
+        {
             if restore.pdb == pde3 {
                 restore.pdb_vidmem = stated.vidmem;
             }
         }
-        if self.pending_unmap_invalidation && self.pending_unmap_invalidation_pdb == pde3 {
+        // The single pending slot is this map's only if the map created or overwrote it: it was
+        // empty before, or it named a different root before. A slot already naming this number is
+        // a pre-existing colliding debt the single-slot model cannot separate, so it is preserved.
+        let pending_owned = !before.pending_unmap_invalidation
+            || before.pending_unmap_invalidation_pdb != self.pending_unmap_invalidation_pdb;
+        if self.pending_unmap_invalidation
+            && self.pending_unmap_invalidation_pdb == pde3
+            && pending_owned
+        {
             self.pending_unmap_invalidation_pdb_vidmem = stated.vidmem;
         }
         if map_status != status::OK {
@@ -8361,6 +8403,12 @@ impl LiveEngine {
         match self.flush_tlb_for_root_checked(stated) {
             Ok(()) => map_status,
             Err(st) => {
+                // The shared map already installed its PTEs and dropped its rollback journal, so a
+                // failed corrective invalidate must keep RM's cleanup ownership: mark the map
+                // unconfirmed and touched exactly as a failed map does (RM's `finish_map_memory_dma`
+                // then records pending cleanup instead of releasing the backing), and book the debt.
+                self.last_map_unconfirmed = true;
+                self.last_map_touched_ptes = true;
                 self.record_pending_unmap_invalidation_root(stated);
                 st
             }
@@ -10503,6 +10551,7 @@ impl Engine for LiveEngine {
             };
             pdb
         };
+        let before = self.default_space_debt_before();
         let st = self.map_sysmem_in_pdb_full(
             target_pdb,
             va,
@@ -10514,7 +10563,7 @@ impl Engine for LiveEngine {
             volatile,
             restore_sparse,
         );
-        self.confirm_default_space_aperture(default_space, target_pdb, st)
+        self.confirm_default_space_aperture(default_space, target_pdb, st, before)
     }
 
     fn map_space_vram(
@@ -10560,6 +10609,7 @@ impl Engine for LiveEngine {
             };
             pdb
         };
+        let before = self.default_space_debt_before();
         let st = self.map_vram_in_pdb_full(
             target_pdb,
             va,
@@ -10570,7 +10620,7 @@ impl Engine for LiveEngine {
             volatile,
             restore_sparse,
         );
-        self.confirm_default_space_aperture(default_space, target_pdb, st)
+        self.confirm_default_space_aperture(default_space, target_pdb, st, before)
     }
 
     fn unmap_space(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
@@ -21001,6 +21051,156 @@ mod tests {
             eng.pending_unmap_invalidation_pdb_vidmem,
             "and it is booked with the aperture the caller stated, not the one the lookup fell back to"
         );
+        eng.clear_and_free();
+    }
+
+    /// A default-space map must restate only the invalidation debt it created itself. A pre-existing
+    /// debt at the same number belongs to whoever took it (here a colliding registered host root), so a
+    /// map that fails before taking any debt leaves it host, while the map's own new debt is stated video.
+    #[test]
+    fn default_space_map_restates_only_debt_it_created() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        let va0 = 0x1_0000_0000;
+
+        // A live PTE to remap later, so its address is known for the forced rollback-restore failure.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        assert_eq!(eng.map_rm_default_vram(va0, 0x40_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(root, va0).unwrap().unwrap();
+
+        // A registered host directory collides with the default root's number, so the lookup answers host.
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // Pre-existing host-aperture debt at the colliding number, taken by an earlier operation.
+        eng.record_failed_unmap_pte(root, 0, va0, pte_addr);
+        eng.record_pending_unmap_invalidation(root);
+        assert!(!eng.failed_pte_restores.as_slice()[0].pdb_vidmem, "fixture: the PTE debt is host");
+        assert!(!eng.pending_unmap_invalidation_pdb_vidmem, "fixture: the invalidation debt is host");
+        let debt_len = eng.failed_pte_restores.len();
+
+        // Phase 1: a default-space map refused before any PTE is written takes no debt of its own, so it
+        // must not flip the pre-existing host debt merely because the number matches.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.map_space_vram_with_flags(0, 0, 0x1_0020_0000, 0x40_0001, 0x1000, 0, false, true, false),
+            status::INVALID_ARGUMENT,
+            "a misaligned VRAM base is refused before any PTE is written"
+        );
+        assert_eq!(eng.failed_pte_restores.len(), debt_len, "the early-failing map created no PTE debt");
+        assert!(
+            !eng.failed_pte_restores.as_slice()[0].pdb_vidmem,
+            "the pre-existing host PTE debt is not flipped to video"
+        );
+        assert!(
+            !eng.pending_unmap_invalidation_pdb_vidmem,
+            "the pre-existing host invalidation debt is not flipped to video"
+        );
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+
+        // Phase 2: a default-space map that creates its own debt. The inner flush fails and the rollback
+        // restore of the live PTE fails, so the map books a NEW PTE restore and a NEW pending invalidation.
+        // Both are stated video; the pre-existing host PTE debt at index 0 stays host.
+        eng.pending_unmap_invalidation = false;
+        eng.pending_unmap_invalidation_pdb = 0;
+        eng.pending_unmap_invalidation_pdb_vidmem = false;
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.fail_write_phys = Some(pte_addr);
+            // Skip the 2 dwords of the forward remap PTE write; fail the 2 dwords of the rollback restore.
+            m.skip_fail_write_hits = 2;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK,
+            "a default-space map whose invalidate fails does not report success"
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert_eq!(eng.failed_pte_restores.len(), debt_len + 1, "the map booked one new PTE restore");
+        assert!(
+            !eng.failed_pte_restores.as_slice()[0].pdb_vidmem,
+            "the pre-existing host PTE debt survives the new map"
+        );
+        assert!(
+            eng.failed_pte_restores.as_slice()[debt_len].pdb_vidmem,
+            "the map's own new PTE debt is stated as video"
+        );
+        assert!(eng.pending_unmap_invalidation, "the failed map books invalidation debt");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "the map's own new invalidation debt is stated as video"
+        );
+        eng.clear_and_free();
+    }
+
+    /// When the shared default-space map succeeds but the corrective video invalidate fails, the PTEs are
+    /// already installed and the rollback journal is gone, so the map must keep RM's cleanup ownership:
+    /// both map-failure flags are set exactly as a failed map sets them, and the video debt is booked.
+    #[test]
+    fn failed_corrective_invalidate_keeps_map_ownership() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // The inner map's single invalidate succeeds; the corrective video invalidate (the next one) fails.
+        let base_tlb = mock.with(|m| m.tlb_flushes);
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_after = Some(base_tlb + 1);
+            m.tlb_commands.clear();
+        });
+        let va = 0x1_0000_0000;
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va, 0x40_0000, 0x1000, 0, false, true, false),
+            status::OK,
+            "the corrective video invalidate fails, so the map does not report success"
+        );
+        assert!(eng.last_map_unconfirmed, "RM must keep cleanup ownership: the map is unconfirmed");
+        assert!(eng.last_map_touched_ptes, "RM must keep cleanup ownership: the map touched PTEs");
+        assert!(eng.pending_unmap_invalidation, "the failed corrective invalidate stays on the books");
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "the debt is booked with the video aperture the caller stated"
+        );
+        // The shared map's PTE is still installed, which is exactly why the failure flags must be set.
+        let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(root, va).unwrap().unwrap();
+        assert_ne!(mock.with(|m| m.read64(pte)), 0, "the installed PTE survives the failed correction");
         eng.clear_and_free();
     }
 
