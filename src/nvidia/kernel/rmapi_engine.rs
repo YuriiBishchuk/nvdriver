@@ -1128,18 +1128,20 @@ struct FailedPteRestore {
     pde0: u64,
     va: u64,
     pte_addr: u64,
+    /// Monotonic creation marker; 0 marks a hand-made record with no default-space owner.
+    seq: u64,
     state: PteRecoveryState,
 }
 
 /// The invalidation debt that existed before a default-space map ran. `confirm_default_space_aperture`
 /// restates only records this map created, so a pre-existing debt at the same number (a colliding
-/// registered host root) keeps the aperture its own owner stated. The map path only appends to
-/// `failed_pte_restores`, so its length is a sound ownership watermark for the new records.
+/// registered host root) keeps the aperture its own owner stated. Monotonic sequence markers, not
+/// vector positions: preflight `reclaim_invalidated_pt()` shrinks and reorders `failed_pte_restores`
+/// inside the map, which a saved length would misdate.
 #[derive(Clone, Copy)]
 struct DefaultSpaceDebtBefore {
-    failed_pte_restores_len: usize,
-    pending_unmap_invalidation: bool,
-    pending_unmap_invalidation_pdb: u64,
+    failed_pte_restores_seq: u64,
+    pending_unmap_invalidation_seq: u64,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -1808,6 +1810,11 @@ pub struct LiveEngine {
     pending_unmap_invalidation_overflow: bool,
     failed_pte_restores: KernelVec<FailedPteRestore>,
     failed_pte_restores_overflow: bool,
+    /// Last `seq` handed out to a pushed `FailedPteRestore`; 0 while none was ever pushed.
+    next_failed_pte_restore_seq: u64,
+    /// Counts writes to the single pending-invalidation slot, so the default-space confirmation can
+    /// tell its own map's overwrite of the slot from a pre-existing debt it must not touch.
+    pending_unmap_invalidation_seq: u64,
     unresolved_pd_migrations: KernelVec<UnresolvedPdMigration>,
     external_pd_roots: KernelVec<ExternalPdRoot>,
     /// Roots this engine built out of its own VRAM window (`uvm_create_vas`,
@@ -2036,6 +2043,8 @@ impl LiveEngine {
             pending_unmap_invalidation_overflow: false,
             failed_pte_restores: KernelVec::new(),
             failed_pte_restores_overflow: false,
+            next_failed_pte_restore_seq: 0,
+            pending_unmap_invalidation_seq: 0,
             unresolved_pd_migrations: KernelVec::new(),
             external_pd_roots: KernelVec::new(),
             vram_pd_roots: KernelVec::new(),
@@ -3022,8 +3031,10 @@ impl LiveEngine {
 
     fn record_failed_unmap_pte(&mut self, pdb: u64, pde0: u64, va: u64, pte_addr: u64) {
         let pdb_vidmem = self.tlb_root(pdb).vidmem;
+        self.next_failed_pte_restore_seq = self.next_failed_pte_restore_seq.wrapping_add(1);
+        let seq = self.next_failed_pte_restore_seq;
         if self.failed_pte_restores.push(FailedPteRestore {
-            pdb, pdb_vidmem, pde0, va, pte_addr, state: PteRecoveryState::UnmapClear,
+            pdb, pdb_vidmem, pde0, va, pte_addr, state: PteRecoveryState::UnmapClear, seq,
         }).is_none() {
             self.failed_pte_restores_overflow = true;
         }
@@ -4047,6 +4058,7 @@ impl LiveEngine {
             };
             if self.pramin_write64_checked(entry.pte_addr, restore_val).is_err() {
                 restore_ok = false;
+                self.next_failed_pte_restore_seq = self.next_failed_pte_restore_seq.wrapping_add(1);
                 let _ = self.failed_pte_restores.push(FailedPteRestore {
                     pdb: pde3,
                     pdb_vidmem,
@@ -4054,6 +4066,7 @@ impl LiveEngine {
                     va: entry.va,
                     pte_addr: entry.pte_addr,
                     state: PteRecoveryState::MapRollback,
+                    seq: self.next_failed_pte_restore_seq,
                 });
             }
             if restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
@@ -4495,6 +4508,9 @@ impl LiveEngine {
     /// `record_pending_unmap_invalidation` for a caller that already knows the aperture the replay has
     /// to claim, so a debt whose root can disagree with its number keeps the statement its owner made.
     fn record_pending_unmap_invalidation_root(&mut self, root: UvmPageDirectoryRoot) {
+        // Every write to the slot carries a fresh ticket, so a caller that snapshotted the counter
+        // before can tell its own overwrite from a debt that was already on file.
+        self.pending_unmap_invalidation_seq = self.pending_unmap_invalidation_seq.wrapping_add(1);
         self.pending_unmap_invalidation = true;
         // Snapshot the aperture the failed flush was meant to have, so `deactivate()` can redo that
         // same invalidation after the witnesses behind it are gone.
@@ -8335,9 +8351,8 @@ impl LiveEngine {
     /// follows can tell this map's new records from a pre-existing colliding root's debt.
     fn default_space_debt_before(&self) -> DefaultSpaceDebtBefore {
         DefaultSpaceDebtBefore {
-            failed_pte_restores_len: self.failed_pte_restores.len(),
-            pending_unmap_invalidation: self.pending_unmap_invalidation,
-            pending_unmap_invalidation_pdb: self.pending_unmap_invalidation_pdb,
+            failed_pte_restores_seq: self.next_failed_pte_restore_seq,
+            pending_unmap_invalidation_seq: self.pending_unmap_invalidation_seq,
         }
     }
 
@@ -8370,28 +8385,22 @@ impl LiveEngine {
             // aperture agrees on host, so its invalidation sequence stays byte-identical.
             return map_status;
         }
-        // Restate only debt this map created. The map path appends to `failed_pte_restores`, so
-        // everything before the watermark belongs to an earlier operation (possibly a colliding
-        // registered host root) and must keep the aperture it was recorded with. An early-failing
-        // map appended nothing, so a pre-existing debt at this number is left untouched.
-        for restore in self
-            .failed_pte_restores
-            .as_mut_slice()
-            .iter_mut()
-            .skip(before.failed_pte_restores_len)
-        {
-            if restore.pdb == pde3 {
+        // Restate only debt this map created. Preflight retry can reclaim quarantined leaf tables
+        // inside the map and remove older records from under a length watermark, so ownership rides
+        // on each record's creation sequence: only records ticketed after the snapshot are this
+        // map's. A hand-made record (seq 0) has no default-space owner by construction. An
+        // early-failing map ticketed nothing, so a pre-existing debt is left untouched.
+        for restore in self.failed_pte_restores.as_mut_slice().iter_mut() {
+            if restore.pdb == pde3 && restore.seq != 0 && restore.seq > before.failed_pte_restores_seq {
                 restore.pdb_vidmem = stated.vidmem;
             }
         }
-        // The single pending slot is this map's only if the map created or overwrote it: it was
-        // empty before, or it named a different root before. A slot already naming this number is
-        // a pre-existing colliding debt the single-slot model cannot separate, so it is preserved.
-        let pending_owned = !before.pending_unmap_invalidation
-            || before.pending_unmap_invalidation_pdb != self.pending_unmap_invalidation_pdb;
+        // The single pending slot is this map's only if the map wrote it: the write counter moved
+        // past the snapshot. An unchanged counter means the slot still holds the debt that was on
+        // file before this map, even if a repeated failure re-booked the same root number.
         if self.pending_unmap_invalidation
             && self.pending_unmap_invalidation_pdb == pde3
-            && pending_owned
+            && self.pending_unmap_invalidation_seq != before.pending_unmap_invalidation_seq
         {
             self.pending_unmap_invalidation_pdb_vidmem = stated.vidmem;
         }
@@ -16025,6 +16034,7 @@ mod tests {
             va,
             pte_addr: pte,
             state: PteRecoveryState::MapRollback,
+            seq: 0,
         };
         assert!(eng.failed_pte_restores.push(restore).is_some());
         let restore_capacity = eng.failed_pte_restores.cap();
@@ -17435,6 +17445,7 @@ mod tests {
                 va: PAGE,
                 pte_addr: pte_table + 8,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
         let failed_restores = eng.failed_pte_restores.as_slice().to_vec();
@@ -19613,6 +19624,7 @@ mod tests {
                     va: va + offset / 8 * 0x1000,
                     pte_addr: pte_a + offset,
                     state: PteRecoveryState::MapRollback,
+                    seq: 0,
                 }).is_some());
             }
             engine.record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
@@ -21205,6 +21217,148 @@ mod tests {
     }
 
     #[test]
+    fn preflight_reclaim_does_not_stale_the_default_space_ownership_marker() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let va0 = 0x1_0000_0000;
+        let va2 = 0x1_0200_0000;
+        assert_eq!(eng.map_rm_default_vram(va0, 0x40_0000, 0x1000, 0), status::OK);
+        assert_eq!(eng.map_rm_default_vram(va2, 0x42_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(root, va0).unwrap().unwrap();
+        let (slot2, leaf2) = eng.walk_v2_pte4k_with_slot_checked(root, va2).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // An older host-aperture debt the preflight reclaim below must not consume, and a
+        // recovery record inside a quarantined leaf table whose parent slot is already
+        // detached, so the map's preflight retry reclaims that leaf mid-map and removes it.
+        eng.record_failed_unmap_pte(root, 0, 0x1_0040_0000, pte_addr + 0x800);
+        eng.record_failed_unmap_pte(root, 0, va2 + 0x10, leaf2 + 16);
+        eng.record_unresolved_pt_detach(root, 0, slot2, leaf2, 0x1000, true, true, true);
+        eng.pt_quiescence_unconfirmed = true;
+        assert_eq!(eng.failed_pte_restores.len(), 2, "fixture: two host debts on file");
+
+        // The map's own post-write invalidate then fails - exactly one more flush is allowed, so
+        // the preflight reclaim above still confirms - and the rollback restore of the live PTE
+        // fails with it, booking the map's own debt after the vector already shrank.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.skip_fail_write_hits = 2;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+            m.fail_tlb_after = None;
+        });
+
+        assert_eq!(eng.unresolved_pt_detaches.len(), 0, "preflight reclaimed the quarantined leaf");
+        assert_eq!(eng.failed_pte_restores.len(), 2, "the victim was reclaimed and one new debt booked");
+        assert!(
+            eng.failed_pte_restores.as_slice().iter().all(|r| r.pte_addr != leaf2 + 16),
+            "the mid-map reclaim removed the victim record"
+        );
+        assert!(
+            !eng.failed_pte_restores.as_slice()[0].pdb_vidmem,
+            "the older host debt is not restated"
+        );
+        assert!(
+            eng.failed_pte_restores.as_slice()[1].pdb_vidmem,
+            "the map's own debt is restated to video despite the mid-map shrink"
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn repeated_default_space_map_failure_keeps_pending_slot_video() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_rm_default_pdb().expect("default root");
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let va0 = 0x1_0000_0000;
+        assert_eq!(eng.map_rm_default_vram(va0, 0x40_0000, 0x1000, 0), status::OK);
+        let (_, pte_addr) = eng.walk_v2_pte4k_with_slot_checked(root, va0).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        assert!(!eng.tlb_root(root).vidmem, "fixture: the lookup answers the registered host record");
+
+        // First failed default-space map: the slot was empty before it, so the host booking
+        // its rollback made is restated to the video the map itself stated.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.fail_write_phys = Some(pte_addr);
+            m.skip_fail_write_hits = 2;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK
+        );
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(eng.pending_unmap_invalidation_pdb_vidmem, "the first failure states its video debt");
+        let debt_len = eng.failed_pte_restores.len();
+
+        // A second failed map at the same root overwrites the same slot with the lookup's
+        // host answer. The slot was WRITTEN during this map, so the video statement must
+        // come back even though the root number never changed.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.skip_fail_write_hits = 2;
+            m.tlb_commands.clear();
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(0, 0, va0, 0x41_0000, 0x1000, 0, false, true, false),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, root);
+        assert!(
+            eng.pending_unmap_invalidation_pdb_vidmem,
+            "a repeated failure keeps the video debt instead of the overwritten host answer"
+        );
+        assert_eq!(eng.failed_pte_restores.len(), debt_len + 1);
+        assert!(eng.failed_pte_restores.as_slice().iter().all(|r| r.pdb_vidmem));
+        eng.clear_and_free();
+    }
+
+    #[test]
     fn pascal_flush_tlb_checked_requires_mmu_ctrl_bit15_set() {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
@@ -21684,6 +21838,7 @@ mod tests {
                 va,
                 pte_addr: pte4k_a,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
         eng.record_unresolved_pt_detach(pdb_a, 0, pde0_slot_a, pte4k_a, 0x1000, false, true, false);
@@ -22279,6 +22434,7 @@ mod tests {
             va: va + 0x2000,
             pte_addr: table + 16,
             state: PteRecoveryState::UnmapClear,
+            seq: 0,
         };
         assert!(eng.failed_pte_restores.push(unrelated).is_some());
 
@@ -22331,6 +22487,7 @@ mod tests {
                 va,
                 pte_addr: leaf,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
 
@@ -22411,6 +22568,7 @@ mod tests {
                 va,
                 pte_addr: leaf,
                 state: PteRecoveryState::MapRollback,
+                seq: 0,
             })
             .is_some());
 
