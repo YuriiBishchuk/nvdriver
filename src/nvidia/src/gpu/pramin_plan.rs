@@ -1,15 +1,24 @@
 //! Pure PRAMIN window-batching and sparse zero-run planners.
 //!
-//! Used by the kernel RM API engine to turn a host-RAM golden GR context shadow
-//! into window-batched BAR0 bulk-zero (`ZeroRun`) and non-zero word-write
-//! (`WriteRun`) operations, and to zero or verify-zero VRAM ranges with one
-//! `NV_PBUS_BAR0_WINDOW` (`0x1700`) select per 64 KiB window.
+//! Intended for the kernel RM API engine, which will turn a host-RAM golden GR
+//! context shadow into window-batched BAR0 bulk-zero (`ZeroRun`) and non-zero
+//! word-write (`WriteRun`) operations, and zero or verify-zero VRAM ranges with
+//! one `NV_PBUS_BAR0_WINDOW` (`0x1700`) select per 64 KiB window.
+//!
+//! That integration has not happened yet: nothing outside this module's own tests
+//! calls these planners, and none of them touches a register.
 
 /// Size in bytes of a single `NV_PBUS_BAR0_WINDOW` PRAMIN window (64 KiB).
 pub const PRAMIN_WINDOW_BYTES: u64 = 0x1_0000;
 
 /// Bitmask for offsets within a 64 KiB PRAMIN window.
 pub const PRAMIN_WINDOW_MASK: u64 = PRAMIN_WINDOW_BYTES - 1;
+
+/// Largest address `NV_PBUS_BAR0_WINDOW` can select. Its `23:0` field is the
+/// window base, so the last reachable byte address is `(1 << 40) - 1`; bits
+/// `25:24` are the target select that `mmu::pramin` clears to pick VID_MEM, so a
+/// larger value would retarget the window instead of moving it.
+pub const PRAMIN_WINDOW_SELECTOR_MAX: u32 = 0x00ff_ffff;
 
 /// Validation error returned when a PRAMIN plan's address or length is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +66,10 @@ pub struct PraminWritePlanner<'a> {
 }
 
 impl<'a> PraminWritePlanner<'a> {
-    /// Validates alignment and address-range bounds (overflow- and 48-bit
-    /// window-safe) and constructs a planner for `words` targeted at `dst_phys`.
+    /// Validates alignment and address-range bounds (overflow-safe, and against
+    /// the 24-bit window address field, which caps the range at the 40-bit byte
+    /// address `(1 << 40) - 1`) and constructs a planner for `words` targeted at
+    /// `dst_phys`.
     pub fn new(dst_phys: u64, words: &'a [u32]) -> Result<Self, PraminPlanError> {
         if dst_phys & 3 != 0 {
             return Err(PraminPlanError::Unaligned);
@@ -71,7 +82,7 @@ impl<'a> PraminWritePlanner<'a> {
             .ok_or(PraminPlanError::Overflow)?;
         if byte_len > 0 {
             let last_word_phys = end_phys - 4;
-            if u32::try_from(last_word_phys >> 16).is_err() {
+            if (last_word_phys >> 16) > u64::from(PRAMIN_WINDOW_SELECTOR_MAX) {
                 return Err(PraminPlanError::Overflow);
             }
         }
@@ -93,6 +104,7 @@ impl Iterator for PraminWritePlanner<'_> {
         }
         let addr = self.dst_phys + (self.index as u64) * 4;
         let window = (addr >> 16) as u32;
+        debug_assert!(window <= PRAMIN_WINDOW_SELECTOR_MAX);
         if self.current_window != Some(window) {
             self.current_window = Some(window);
             return Some(PraminWriteOp::SelectWindow(window));
@@ -150,8 +162,9 @@ impl PraminWindowSpanIter {
     ///
     /// When `bytes == 0`, returns an empty iterator regardless of `phys`
     /// alignment (matching `(0..0).step_by(4)`). For `bytes > 0`, `phys` must
-    /// be 4-byte aligned and the final 32-bit word must fit in `u64` with a
-    /// `u32` PRAMIN window selector (`last_word >> 16 <= u32::MAX`).
+    /// be 4-byte aligned and the final 32-bit word must land inside the 24-bit
+    /// window address field (`last_word >> 16 <= PRAMIN_WINDOW_SELECTOR_MAX`,
+    /// i.e. below the 40-bit byte address `1 << 40`).
     pub fn new(phys: u64, bytes: u64) -> Result<Self, PraminPlanError> {
         if bytes == 0 {
             return Ok(Self {
@@ -170,7 +183,7 @@ impl PraminWindowSpanIter {
             .checked_add(byte_span)
             .ok_or(PraminPlanError::Overflow)?;
         let last_word_phys = end_phys - 4;
-        if u32::try_from(last_word_phys >> 16).is_err() {
+        if (last_word_phys >> 16) > u64::from(PRAMIN_WINDOW_SELECTOR_MAX) {
             return Err(PraminPlanError::Overflow);
         }
         Ok(Self {
@@ -188,6 +201,7 @@ impl Iterator for PraminWindowSpanIter {
             return None;
         }
         let window = (self.cur_phys >> 16) as u32;
+        debug_assert!(window <= PRAMIN_WINDOW_SELECTOR_MAX);
         let win_offset = (self.cur_phys & PRAMIN_WINDOW_MASK) as u32;
         let words_to_win_end = (PRAMIN_WINDOW_BYTES - u64::from(win_offset)) / 4;
         let word_count = self.remaining_words.min(words_to_win_end);
@@ -207,7 +221,17 @@ impl Iterator for PraminWindowSpanIter {
 /// and restoring and verifying `NV_PBUS_BAR0_WINDOW` once at the end.
 ///
 /// The restore is always attempted once `saved` has been read, even if a
-/// window select, data read, or non-zero check fails.
+/// window select, data read, or non-zero check fails. A restore that fails
+/// afterwards never replaces that first error: the two are evaluated separately
+/// and combined with `result.and(restore)`, so a caller can still tell "this
+/// range is not zero" from "the window register is stuck".
+///
+/// Caller ownership contract: the caller must serialize every PRAMIN selector
+/// access from this save through this restore, because the value written back is
+/// the one read at entry. On `Err` the selector may be left on a window this
+/// function selected, or on `saved` when only the restore verification failed,
+/// so the caller must re-establish a known selector state before resuming any
+/// dependent work.
 pub fn verify_zero_pascal_with<RWin, WWin, RData>(
     phys: u64,
     bytes: u64,
@@ -236,11 +260,14 @@ where
         }
         Ok(())
     })();
-    write_window(saved)?;
-    if read_window() != Some(saved) {
-        return Err(-5);
-    }
-    result
+    let restore = write_window(saved).and_then(|()| {
+        if read_window() == Some(saved) {
+            Ok(())
+        } else {
+            Err(-5)
+        }
+    });
+    result.and(restore)
 }
 
 #[cfg(test)]
@@ -483,17 +510,25 @@ mod tests {
         assert!(PraminWritePlanner::new(0x1001, &[1]).is_err());
         assert!(PraminWritePlanner::new(0x1002, &[]).is_err());
         assert!(PraminWritePlanner::new(u64::MAX - 3, &[1]).is_err());
-        // Window selector overflow: 1 << 48 => (addr >> 16) = 1 << 32 > u32::MAX
+        // A selector past the 24-bit address field would reach bits 25:24, which
+        // select the target rather than widening the window.
         assert!(PraminWritePlanner::new(1u64 << 48, &[1]).is_err());
-        // Last valid 32-bit word in 48-bit PRAMIN space:
-        let max_valid = (u64::from(u32::MAX) << 16) + 0xfffc;
+        assert!(PraminWritePlanner::new(1u64 << 40, &[1]).is_err());
+        assert!(PraminWritePlanner::new(
+            ((u64::from(PRAMIN_WINDOW_SELECTOR_MAX) + 1) << 16) - 4,
+            &[1, 2]
+        )
+        .is_err());
+        // Last valid 32-bit word in the 40-bit PRAMIN address space:
+        let max_valid = (u64::from(PRAMIN_WINDOW_SELECTOR_MAX) << 16) + 0xfffc;
+        assert_eq!(max_valid, (1u64 << 40) - 4);
         let ops: Vec<_> = PraminWritePlanner::new(max_valid, &[0x42])
             .unwrap()
             .collect();
         assert_eq!(
             ops,
             vec![
-                PraminWriteOp::SelectWindow(u32::MAX),
+                PraminWriteOp::SelectWindow(PRAMIN_WINDOW_SELECTOR_MAX),
                 PraminWriteOp::WriteRun {
                     win_offset: 0xfffc,
                     start_word: 0,
@@ -501,8 +536,21 @@ mod tests {
                 },
             ]
         );
-        // One more word overflows the 32-bit window selector.
+        // One more word crosses the 24-bit window selector.
         assert!(PraminWritePlanner::new(max_valid, &[0x42, 0x43]).is_err());
+        // No accepted plan may emit a selector that spills into the target bits.
+        for count in 0..=2 {
+            let selectors: Vec<u32> = PraminWritePlanner::new(max_valid, &vec![0x42; count])
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|op| match op {
+                    PraminWriteOp::SelectWindow(w) => Some(w),
+                    _ => None,
+                })
+                .collect();
+            assert!(selectors.iter().all(|&w| w <= PRAMIN_WINDOW_SELECTOR_MAX));
+        }
     }
 
     #[test]
@@ -541,9 +589,24 @@ mod tests {
                 },
             ]
         );
-        // Rejects unaligned phys for non-zero bytes, and window overflow.
+        // Rejects unaligned phys for non-zero bytes, and window overflow: a
+        // selector past the 24-bit address field would reach the target bits.
         assert!(PraminWindowSpanIter::new(0x1002, 4).is_err());
         assert!(PraminWindowSpanIter::new(1u64 << 48, 4).is_err());
+        assert!(PraminWindowSpanIter::new(1u64 << 40, 4).is_err());
+        // The last valid word sits at `(1 << 40) - 4` and selects 0x00ff_ffff.
+        let spans: Vec<_> = PraminWindowSpanIter::new((1u64 << 40) - 4, 4)
+            .unwrap()
+            .collect();
+        assert_eq!(
+            spans,
+            vec![PraminWindowSpan {
+                window: PRAMIN_WINDOW_SELECTOR_MAX,
+                win_offset: 0xfffc,
+                word_count: 1,
+            }]
+        );
+        assert!(PraminWindowSpanIter::new((1u64 << 40) - 4, 8).is_err());
     }
 
     #[test]
@@ -731,5 +794,59 @@ mod tests {
             assert_eq!(res, Err(-5));
             assert_eq!(writes, 0);
         }
+    }
+
+    #[test]
+    fn verify_zero_pascal_restore_failure_keeps_the_first_error() {
+        use core::cell::Cell;
+
+        // A non-zero data read (-5) followed by a restore write that fails with a
+        // distinct error (-121): the restore is still attempted, and the
+        // verification verdict is what the caller gets back.
+        let saved_win = 0x1234u32;
+        let cur_win = Cell::new(saved_win);
+        let mut restore_attempts = 0usize;
+        let mut data_reads = 0usize;
+        let res = verify_zero_pascal_with(
+            0x2_b700_3000,
+            0x1000,
+            || Some(cur_win.get()),
+            |w| {
+                if w == saved_win {
+                    restore_attempts += 1;
+                    return Err(-121);
+                }
+                cur_win.set(w);
+                Ok(())
+            },
+            |off| {
+                data_reads += 1;
+                Some(if off == 0x3004 { 7 } else { 0 })
+            },
+        );
+        assert_eq!(res, Err(-5));
+        assert_eq!(restore_attempts, 1, "restore must be attempted anyway");
+        assert_eq!(data_reads, 2, "verification stops at the first bad word");
+
+        // The same restore path still reports its own error when the data reads
+        // were clean, so a stuck selector is not silently forgiven.
+        let cur_win = Cell::new(saved_win);
+        let mut restore_attempts = 0usize;
+        let res = verify_zero_pascal_with(
+            0x2_b700_3000,
+            16,
+            || Some(cur_win.get()),
+            |w| {
+                if w == saved_win {
+                    restore_attempts += 1;
+                    return Err(-121);
+                }
+                cur_win.set(w);
+                Ok(())
+            },
+            |_| Some(0),
+        );
+        assert_eq!(res, Err(-121));
+        assert_eq!(restore_attempts, 1);
     }
 }
