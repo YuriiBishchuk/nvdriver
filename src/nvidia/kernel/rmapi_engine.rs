@@ -3733,10 +3733,14 @@ impl LiveEngine {
         if self.failed_pte_restores.as_slice().iter().any(|r| r.pte_addr == root) {
             return false;
         }
+        // A debt is booked on an identity, not on a number: only records naming this root's
+        // own aperture may block its recovery. A host-aperture record sharing the address
+        // describes a walk this sweep never reached, and teardown still owes it.
+        let native_vidmem = self.tlb_root_for_built_pd(root).vidmem;
         let mut pending = false;
         for index in 0..self.failed_pte_restores.len() {
             let restore = self.failed_pte_restores.as_slice()[index];
-            if restore.pdb != root {
+            if restore.pdb != root || restore.pdb_vidmem != native_vidmem {
                 continue;
             }
             pending = true;
@@ -3777,7 +3781,7 @@ impl LiveEngine {
             .failed_pte_restores
             .as_slice()
             .iter()
-            .any(|r| r.pdb == root || r.pte_addr == root)
+            .any(|r| (r.pdb == root && r.pdb_vidmem == native_vidmem) || r.pte_addr == root)
     }
 
     /// Reads one intermediate MMU-v2 directory entry of the 4 KiB walk: `Ok(None)` for an
@@ -3974,12 +3978,15 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || root == 0 || !self.uses_mmu_v2() {
             return false;
         }
+        // The same identity rule as the recovery above: only a debt on this root's own aperture
+        // may block retiring it.
+        let native_vidmem = self.tlb_root_for_built_pd(root).vidmem;
         if self.pdb_has_unresolved_migration(root)
             || self
                 .failed_pte_restores
                 .as_slice()
                 .iter()
-                .any(|r| r.pdb == root || r.pte_addr == root)
+                .any(|r| (r.pdb == root && r.pdb_vidmem == native_vidmem) || r.pte_addr == root)
             || (self.prepared_map_pdb == root && !self.prepared_map_links.is_empty())
         {
             return false;
@@ -20864,9 +20871,11 @@ mod tests {
         });
         assert!(!eng.retire_native_space_pdb_tree(root));
         eng.unresolved_pd_migrations.clear_len();
+        // v2_native_test_engine runs in VoltaGv100 mode where normalize_recorded_root
+        // always yields vidmem=false, so the blocking record must carry the same aperture.
         let _ = eng.failed_pte_restores.push(FailedPteRestore {
             pdb: root,
-            pdb_vidmem: true,
+            pdb_vidmem: false,
             pde0: 0,
             va: 0,
             pte_addr: pde0,
@@ -25697,6 +25706,84 @@ mod tests {
         eng.clear_and_free();
     }
 
+    /// Review 6523940824 (finding 1): a host-aperture `FailedPteRestore` that shares the quarantined
+    /// native root's number names a different walk, so the recovery must settle its own video record
+    /// and report success while leaving the colliding host debt on the book for teardown to replay.
+    /// With an address-only comparison the host record survives the flush, the tail check still sees
+    /// `pdb == root`, and the recovery reports failure - blocking a rebuild that has nothing left owed.
+    #[test]
+    fn quarantined_native_root_recovery_is_not_blocked_by_a_colliding_host_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(root), abandoned: false })
+            .expect("recorded host root");
+        // The recovery's own debt, booked on the video root it built and is about to flush.
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the video record");
+        assert!(eng
+            .failed_pte_restores
+            .push(FailedPteRestore {
+                pdb: root,
+                pdb_vidmem: true,
+                pde0: 0,
+                va: 0x1_0000_0000,
+                pte_addr: 0,
+                state: PteRecoveryState::AwaitingInvalidation,
+                seq: 0,
+            })
+            .is_some());
+        let video_len = eng.failed_pte_restores.len();
+        // A host-aperture debt on the same number, taken by its own registrant.
+        assert!(eng.failed_pte_restores.reserve_one(), "room for the host record");
+        eng.record_failed_unmap_pte_root(system_root(root), 0, 0x1_0020_0000, 0);
+        assert_eq!(eng.failed_pte_restores.len(), video_len + 1, "both debts are booked");
+        assert!(
+            eng.failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root && !r.pdb_vidmem && r.va == 0x1_0020_0000),
+            "fixture: the colliding debt is stated host"
+        );
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.recover_quarantined_native_root_pte_restores(root),
+            "the host debt sharing the number does not block the native root's own recovery"
+        );
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>()),
+            vec![((root >> 12) as u32) << 4],
+            "the flush still claims only the video aperture the recovery owns"
+        );
+        assert!(
+            eng.failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root && !r.pdb_vidmem && r.va == 0x1_0020_0000),
+            "the colliding host FailedPteRestore debt stays on the book for teardown"
+        );
+        assert!(
+            !eng.failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root && r.pdb_vidmem),
+            "while the recovery's own video record is settled"
+        );
+        eng.clear_and_free();
+    }
+
     /// Review 6522311449 (finding 2): `ensure_native_space_pdb()` maps the three global GR buffers into
     /// the root it just allocated, and that mapper asked the lookup what the new number was. A host
     /// registration sharing the address answered, so the map of the engine's own video directory
@@ -25878,6 +25965,9 @@ mod tests {
             commands.iter().any(|c| c.0 == host_word),
             "a host root selected under another space is never forced to video"
         );
+        // Inspect only the commands the unmap appends: the map above already proved its own
+        // flush, and leaving its records in the book would let the map satisfy this assertion.
+        mock.with(|m| m.tlb_commands.clear());
         assert_eq!(
             eng.unmap_space_checked(0, root, 22, va, 0x1000, false),
             status::OK,
@@ -25887,6 +25977,10 @@ mod tests {
         assert!(
             commands.iter().any(|c| c.0 == host_word),
             "the unmap invalidated the walk its caller mapped through"
+        );
+        assert!(
+            !commands.iter().any(|c| c.0 == host_word & !2),
+            "and it claimed the host aperture, never the video one sharing the number"
         );
         eng.clear_and_free();
     }
