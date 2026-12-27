@@ -1300,7 +1300,9 @@ enum PdRetirement {
 /// confirmation that reaches a root nobody here can name - including the obligation an overflow stands
 /// for. `Roots` lists exactly the roots whose own `ALL_VA | ALL_PDB` invalidate was confirmed: a record
 /// booked on the opposite aperture of one of those numbers describes a walk that command never reached,
-/// so it stays on the book for a confirmation that does reach it.
+/// so it stays on the book for a confirmation that does reach it. Both sides of that comparison go
+/// through [`normalize_recorded_root`], so on an architecture that encodes no aperture a caller may
+/// name a root with either statement of it.
 #[derive(Clone, Copy)]
 enum InvalidationScope<'a> {
     All,
@@ -5194,7 +5196,14 @@ impl LiveEngine {
             InvalidationScope::All => true,
             InvalidationScope::Roots(roots) => {
                 let root = normalize_recorded_root(phys, recorded_vidmem, encoded);
-                if roots.iter().any(|name| *name == root) {
+                // Both sides of this comparison are normalized. A caller that hands in the root its
+                // registration stated rather than the one `tlb_root_recorded()` flushed still names
+                // this number, and only where the architecture encodes an aperture does the aperture
+                // it carries describe a second walk this confirmation never reached.
+                if roots
+                    .iter()
+                    .any(|name| normalize_recorded_root(name.phys, name.vidmem, encoded) == root)
+                {
                     return true;
                 }
                 // Only a number this confirmation names in the other aperture is outside its reach:
@@ -24314,6 +24323,76 @@ mod tests {
         assert!(
             !survivors[0].sparse_adopted && survivors[0].sparse_adopt_pending,
             "the sparse adoption a full sweep promotes is root-scoped work too"
+        );
+        eng.clear_and_free();
+    }
+
+    /// CodeRabbit (review 6520527636, :5197): the retirement a confirmed invalidation performs matched
+    /// the normalized record against the root its caller had stated. Only Maxwell/Pascal encode an
+    /// aperture, so on Volta/GSP a record always reads back `vidmem = false`, while
+    /// `uvm_set_page_directory` names the migration destination with the aperture UVM stated for it:
+    /// the same number, never equal, and the same-address fallback then refused a confirmation that had
+    /// flushed the only walk those entries could still be cached under. The quarantine stayed tracked
+    /// and its sparse adoption unpromoted for the life of the engine, where the unscoped retirement this
+    /// commit replaced used to reclaim it.
+    #[test]
+    fn a_volta_commit_reaches_the_records_of_the_root_it_flushed() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let old = eng.alloc_vram(0x1000, 0x1000).expect("old page directory");
+        let new = eng.alloc_vram(0x1000, 0x1000).expect("new page directory");
+        let inst = eng.alloc_vram(0x1000, 0x1000).expect("instance block");
+        eng.pramin_write64(inst + 0x200, old | 0xc00);
+        eng.pramin_write64(inst + 0x2a0, old | 0xc00);
+        let va = 0x1_0000_0000;
+        assert_eq!(
+            eng.map_vram_in_pdb(new, va, 0x40_0000, 0x2000, 0),
+            status::OK,
+            "fixture: a live table under the destination root"
+        );
+        let (slot, child) = eng.walk_v2_pte4k_with_slot_checked(new, va).unwrap().unwrap();
+        // Booked the way the unmap path books it: on the root the flush claims, which on this
+        // architecture carries no aperture at all however the caller states one.
+        let booked = eng.tlb_root_recorded(new, true);
+        assert!(!booked.vidmem, "fixture: Volta drops the aperture a record was stated with");
+        assert!(eng.unresolved_pt_detaches.reserve_one(), "room for the record");
+        eng.record_unresolved_pt_detach_with_sparse_root(
+            booked,
+            0,
+            slot,
+            child,
+            0x1000,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        mock.with(|m| {
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(old), video_root(new), None, 0, &[inst]),
+            status::OK,
+            "fixture: the commit reached every root it named"
+        );
+        let commands = mock.with(|m| m.tlb_commands.iter().map(|c| c.0).collect::<Vec<u32>>());
+        assert!(
+            commands.contains(&((new >> 8) as u32)),
+            "fixture: the commit invalidated the destination root this record names"
+        );
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1, "and left the quarantine on the book");
+        let record = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(record.pde3, new, "on the root the commit named");
+        assert!(
+            record.sparse_adopted && !record.sparse_adopt_pending,
+            "a confirmation of the only walk of a root reaches the record booked on it"
         );
         eng.clear_and_free();
     }
