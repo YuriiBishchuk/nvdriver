@@ -323,8 +323,18 @@ mod tests {
     /// Header words: [0..12]=unused, [12..16]=desc_offset, [16..20]=image_start,
     /// [20..24]=available_bytes.  Descriptor words: [0..4]=imem_pages (×256),
     /// [8..12]=code_offset, [12..16]=bootloader_size_raw.
+    ///
+    /// The buffer carries the whole payload `graphics` slices out of the bootloader,
+    /// not just the descriptor: `code_start = image_start + code_offset` and the span
+    /// runs `aligned(bootloader_size_raw, 256)` bytes, so offsets 72..328 must exist.
+    /// A header+descriptor-only buffer (48 bytes) would make `graphics` fail the
+    /// `bootloader.get(code_start..bootloader_end)` lookup instead of reaching the
+    /// guard a test wants to pin down.
     fn fake_bootloader(desc_off: usize, image_start: usize, available: u32) -> Vec<u8> {
-        let mut v = vec![0u8; desc_off + 24];
+        let code_offset = 24usize;
+        let bootloader_size = 256usize;
+        let len = (desc_off + 24).max(image_start + code_offset + bootloader_size);
+        let mut v = vec![0u8; len];
         v[12..16].copy_from_slice(&(desc_off as u32).to_le_bytes());
         v[16..20].copy_from_slice(&(image_start as u32).to_le_bytes());
         v[20..24].copy_from_slice(&available.to_le_bytes());
@@ -391,13 +401,26 @@ mod tests {
     fn graphics_rejects_empty_instructions() {
         let bl = fake_bootloader(24, 48, 1024);
         let sig = fake_signature(FALCON_FECS);
-        let fw = GraphicsFirmware {
+        // Control case first: with the same fixture and nonempty instructions the call
+        // must succeed, so the empty-instructions guard is the only thing that can make
+        // the assertion below fail.
+        let accepted = GraphicsFirmware {
+            bootloader: &bl,
+            instructions: &[0u8; 256],
+            data: &[0u8; 256],
+            signature: &sig,
+        };
+        assert!(
+            graphics(accepted, FALCON_FECS).is_ok(),
+            "fixture must parse and load with nonempty instructions"
+        );
+        let rejected = GraphicsFirmware {
             bootloader: &bl,
             instructions: &[],
             data: &[0u8; 256],
             signature: &sig,
         };
-        assert_eq!(graphics(fw, FALCON_FECS).err(), Some(Error::Firmware));
+        assert_eq!(graphics(rejected, FALCON_FECS).err(), Some(Error::Firmware));
     }
 
     // ── Placement::calculate (exposed through next_entry) ────────────────────
