@@ -330,6 +330,12 @@ mod tests {
         v[desc_off..desc_off + 4].copy_from_slice(&1u32.to_le_bytes());
         v[desc_off + 8..desc_off + 12].copy_from_slice(&24u32.to_le_bytes());
         v[desc_off + 12..desc_off + 16].copy_from_slice(&256u32.to_le_bytes());
+        // Fill the bootloader payload with a nonzero pattern so the compose test can
+        // detect a missing or misplaced parts[0] copy (CodeRabbit 5077458750).
+        let payload = image_start + code_offset;
+        for (i, b) in v[payload..payload + bootloader_size].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(0x80);
+        }
         v
     }
 
@@ -542,7 +548,12 @@ mod tests {
         assert_eq!(word(0x300 + 192), 0x1000, "fecs lsb image offset");
         assert_eq!(word(0x300 + 204), 256, "fecs lsb bootloader size");
         // The three payloads are serialized at their image/code/data offsets.
-        assert_eq!(&out[0x1000..0x1100], &[0u8; 256], "fecs bootloader span");
+        let bl_payload: Vec<u8> = (0..256u32).map(|i| (i as u8).wrapping_add(0x80)).collect();
+        assert_eq!(
+            &out[0x1000..0x1100],
+            &bl_payload[..],
+            "fecs bootloader span"
+        );
         let ins: Vec<u8> = (0..256u32).map(|w| 0x11u8.wrapping_mul(w as u8)).collect();
         let dat: Vec<u8> = (0..256u32).map(|w| 0x22u8.wrapping_mul(w as u8)).collect();
         assert_eq!(&out[0x1100..0x1200], &ins[..], "fecs code at img+256");
