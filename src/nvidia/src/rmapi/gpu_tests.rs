@@ -4707,9 +4707,12 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
             let code = control(&mut node, CMD_CE_2A02, &mut request, &mut []);
             let backed = match ce {
                 CeState::Loaded(mapping) => mapping.pce_mask_for_lce(lce as usize) != 0,
+                // The four-copy fallback advertises CE0..CE3 while the state is `Unknown`, so
+                // every advertised engine must stay queryable there (CodeRabbit 5077085626).
+                CeState::Unknown => present & (1 << lce) != 0,
                 _ => false,
             };
-            if matches!(ce, CeState::Loaded(_)) {
+            if matches!(ce, CeState::Loaded(_) | CeState::Unknown) {
                 assert_eq!(
                     backed,
                     present & (1 << lce) != 0,
@@ -4720,16 +4723,22 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
                 status::INVALID_STATE.0
             } else if backed {
                 0
-            } else if matches!(ce, CeState::Loaded(_)) {
+            } else if matches!(ce, CeState::Loaded(_) | CeState::Unknown) {
                 status::NOT_SUPPORTED.0
             } else {
-                // Before the load, or with the window unread: the general handler answers, which
-                // the four-copy path does not change.
+                // Before the load: the general handler answers, which the four-copy path does
+                // not change.
                 continue;
             };
             assert_eq!(code, expected, "{name}: GET_CE_PCE_MASK CE{lce}");
             if expected != 0 {
                 assert_eq!(request, before, "{name}: a refusal writes nothing");
+            } else if ce == CeState::Unknown {
+                assert_eq!(
+                    word(&request, 4),
+                    1 << lce,
+                    "{name}: the unknown-state fallback names one in-window PCE"
+                );
             }
         }
 
@@ -4755,7 +4764,20 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
             for lce in 0..4u32 {
                 let at = 2 * lce as usize;
                 let cap = u16::from_le_bytes(caps[at..at + 2].try_into().unwrap());
-                let want = if lce < 2 { 0x03e3 } else { 0x03e0 };
+                // A published mapping carries its own GRCE shared bit on the graphics
+                // engines (`0x03e1` unshared, `0x03e3` shared, the general handler's shape);
+                // only the captured `Unknown` fallback claims both shared.
+                let want = match (lce, ce) {
+                    (0..=1, CeState::Loaded(mapping)) => {
+                        if mapping.grce_shared(lce as usize) {
+                            0x03e3
+                        } else {
+                            0x03e1
+                        }
+                    }
+                    (0..=1, _) => 0x03e3,
+                    _ => 0x03e0,
+                };
                 assert_eq!(
                     cap,
                     if present & (1 << lce) != 0 { want } else { 0 },
@@ -4911,6 +4933,17 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
         CeState::Loaded(CeMapping::from_present_mask(0, 0)),
         Some(FUSE),
         0,
+    );
+    // A shared GRCE whose selector targets an LCE no PCE backs must not be advertised:
+    // `stubbed()` alone keeps LCE0 because the shared bit is set, yet `GET_CE_PCE_MASK`
+    // answers 0 for it (CodeRabbit 5077085608). Only the PCE-backed LCE1 stays.
+    let mut shared_target = CeMapping::from_present_mask(0x02, 0);
+    shared_target.grce[0] = (1 << 30) | 3; // GRCE_SHARED selecting LCE3
+    check(
+        "loaded with a shared grce targeting an unbacked lce",
+        CeState::Loaded(shared_target),
+        Some(FUSE),
+        0x02,
     );
     check("invalidated", CeState::Invalidated, Some(FUSE), 0);
     check("not loaded", CeState::NotLoaded, Some(FUSE), 0);
