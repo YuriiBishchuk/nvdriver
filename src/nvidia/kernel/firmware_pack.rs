@@ -186,3 +186,60 @@ impl LoadedPack {
         Pack::parse(self.0.bytes()).map_err(Error::Format)
     }
 }
+
+// Derived-from: #332 c299d891 (mstsirkin). Additive raw-firmware handle for the standalone gp107
+// GR modules (`gp107_gr.rs` / `gp107_firmware.rs`), which are not on master yet. master's existing
+// packed-container `LoadedPack` path is left untouched; this only reuses the same `request_cstr`
+// loader to hold one uninterpreted firmware blob. No caller on master references it yet, hence the
+// `dead_code` allow, matching the other not-yet-linked kernel modules in `kernel/lib.rs`.
+/// One NUL-terminated firmware file held by the Linux loader until release, without parsing it as a
+/// packed container.
+#[allow(dead_code)]
+pub(crate) struct FirmwareBytes {
+    handle: NonNull<c_void>,
+    data: NonNull<u8>,
+    size: usize,
+}
+
+#[allow(dead_code)]
+impl FirmwareBytes {
+    /// Request one NUL-terminated firmware file through Linux.
+    /// # Safety
+    /// The PCI token must belong to the live owner and the caller must be sleepable.
+    pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        if name.last() != Some(&0) {
+            return Err(-22);
+        }
+        // SAFETY: the caller's contract, which is the one of `request_cstr`.
+        let Requested { handle, data, size } =
+            unsafe { request_cstr(pci, name.as_ptr()) }.map_err(|e| e.errno())?;
+        Ok(Self { handle, data, size })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the loader keeps the buffer alive and unchanged until the release in `drop`.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for FirmwareBytes {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `request_cstr`, and this is its only owner.
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name without its terminating NUL is refused before the loader is ever called, so the guard
+    /// is checkable without a live firmware request (`pci` is never dereferenced on this path).
+    #[test]
+    fn firmware_bytes_refuses_a_name_without_its_nul() {
+        // SAFETY: `request` returns on the guard before using `pci` or calling the loader.
+        let refused =
+            unsafe { FirmwareBytes::request(core::ptr::null_mut(), b"nvidia-rs/gp10x.fw") };
+        assert_eq!(refused.err(), Some(-22));
+    }
+}
