@@ -3811,7 +3811,7 @@ impl GpuFacts {
     /// StateLoad. Derived from the `wt-gp107m-gr-port` four-copy-engine path; `0x1c8c_10de`
     /// (GTX 1050 Ti Mobile / GP107M) added from the stock capture in nvdriver/nvdriver#2145
     /// (comment 8143213740, @faroque-sm).
-    fn has_gp107_four_copy_engines(&self) -> bool {
+    pub(crate) fn has_gp107_four_copy_engines(&self) -> bool {
         matches!(
             self.pci_device_id,
             0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1c8c_10de | 0x1cb6_10de
@@ -18328,7 +18328,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if !ready {
                         return status::NOT_SUPPORTED;
                     }
-                    return kernel_ce::gp107_four_copy_engine_list(params);
+                    // CMD_ENGINES (0x20800170) writes the list inline in its v2 block; the legacy
+                    // CMD_GPU_0123 (0x20800123) keeps its 16-byte parameter block plus a separate
+                    // list buffer, so it must be answered through engines_v1 with the same IDs.
+                    return if method.id == CMD_ENGINES {
+                        kernel_ce::gp107_four_copy_engine_list(params)
+                    } else {
+                        kernel_ce::gp107_four_copy_engines_v1(params, self.nested)
+                    };
                 }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {

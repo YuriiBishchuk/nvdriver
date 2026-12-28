@@ -316,6 +316,20 @@ impl CeMapping {
         }
     }
 
+    /// Board-specific four-LCE topology for the GP107 boards that advertise four copy engines. It
+    /// keeps the chip's physical PCE window ([`Self::pce_window`]) but widens the logical CE count
+    /// from the default GP107 three to four, so a `PCE2LCE_CONFIG` word that selects LCE3 is
+    /// retained instead of being dropped by the three-LCE cap. This keeps `GET_CE_PCE_MASK` for CE3
+    /// (`0xc`) consistent with the four copy engines reported by `CMD_ENGINES`/`CMD_CE_ALL_CAPS`.
+    pub fn gp107_four_copy_mapping(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> Option<Self> {
+        // Physical PCE count is unchanged; only the logical CE count (`max_lce`) widens to four.
+        let (pce_count, _) = Self::pce_window(arch);
+        Self::decode_partial_pce(arch, values, pce_count, 4)
+    }
+
     /// `_nv019120rm`: bit i set when LCE i is stubbed.
     pub fn stubbed(&self) -> u32 {
         let mut mask = 0;
@@ -537,23 +551,37 @@ pub fn engines_v1(
 /// (Quadro P2000 Mobile, GTX 1050 / 1050 Ti incl. the GP107M `10de:1c8c`, Quadro P620). Derived
 /// from the `wt-gp107m-gr-port` four-copy-engine path; the `10de:1c8c` board capture is evidenced
 /// in nvdriver/nvdriver#2145 (comment 8143213740, @faroque-sm).
+/// The nine engine IDs the NVIDIA driver reports on the four-copy GP107 boards, in `GET_ENGINES`
+/// order. Shared by the v2 inline list ([`gp107_four_copy_engine_list`]) and the legacy
+/// `0x20800123` handler ([`gp107_four_copy_engines_v1`]).
+pub(crate) const GP107_FOUR_COPY_ENGINES: [u32; 9] =
+    [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
+
 pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8]) -> NvStatus {
-    const ENGINES: [u32; 9] = [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
+    params[..4].copy_from_slice(&(GP107_FOUR_COPY_ENGINES.len() as u32).to_le_bytes());
     for (word, &engine) in params[4..]
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
-        .zip(ENGINES.iter())
+        .zip(GP107_FOUR_COPY_ENGINES.iter())
     {
         // hygiene-allow: black_box (keeps the per-engine writes from collapsing into a memcpy
         // that the kernel build of this crate does not link)
         *word = core::hint::black_box(engine).to_le_bytes();
     }
     status::OK
+}
+
+/// The legacy `0x20800123` `NV2080_CTRL_CMD_GPU_GET_ENGINES` answer for the four-copy GP107
+/// boards: the same nine engine IDs as [`gp107_four_copy_engine_list`], but in the v1 wire format
+/// (a 16-byte parameter block whose word at offset 8 is a pointer into a separate list buffer),
+/// which [`engines_v1`] produces. Routing `CMD_GPU_0123` through the inline v2 writer instead
+/// would overwrite the caller's parameter block with the wrong layout.
+pub(crate) fn gp107_four_copy_engines_v1(params: &mut [u8], nested: &mut [u8]) -> NvStatus {
+    engines_v1(GP107_FOUR_COPY_ENGINES.iter().copied(), params, nested)
 }
 
 #[cfg(test)]
@@ -588,6 +616,39 @@ mod tests {
         assert_eq!(
             gp107_four_copy_engine_list(&mut small),
             status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_engines_v1_answers_count_nine_for_a_16_byte_request() {
+        // 0x20800123 count-only request: a 16-byte parameter block whose offset-8 list pointer is
+        // zero must succeed and report the nine four-copy engines as the count, in the v1 layout.
+        let mut params = [0u8; 16];
+        let mut nested = [0u8; 4 * 9];
+        assert_eq!(
+            gp107_four_copy_engines_v1(&mut params, &mut nested),
+            status::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(params[0..4].try_into().unwrap()),
+            9,
+            "legacy CMD_GPU_0123 count must be nine"
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_mapping_retains_lce3() {
+        // A physical PCE word selecting logical copy engine 3 survives the four-copy decode, which
+        // widens the logical CE count to four; the default GP107 three-LCE window would drop it.
+        let arch = [0x130u32, 7, 0];
+        let mut values = [PCE_ASSIGNED_LCE_NONE; PCE_COUNT + GRCE_COUNT];
+        values[0] = 3;
+        let mapping = CeMapping::gp107_four_copy_mapping(arch, &values)
+            .expect("four-copy mapping must decode");
+        assert_ne!(
+            mapping.pce_mask_for_lce(3),
+            0,
+            "CE3 PCE mask must be non-zero when a PCE word selects LCE3"
         );
     }
 
