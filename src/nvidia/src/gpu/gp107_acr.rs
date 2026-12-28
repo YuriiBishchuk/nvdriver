@@ -86,7 +86,16 @@ impl<'a> AcrFirmware<'a> {
             .start
             .checked_next_multiple_of(0x100)
             .ok_or(Error::Firmware)?;
-        let rounded_secure = rounded_secure_start..secure_code.end;
+        // The secure segment is measured from its rounded start with the original byte count,
+        // exactly the span `boot_descriptor` encodes (`secure_offset..secure_offset + secure_size`).
+        // Keeping the unshifted `secure_code.end` here leaves the tail
+        // `[secure_code.end, rounded_secure_start + len)` (and an inverted range when rounding
+        // pushes the start past the original end) unchecked against the other segments.
+        let secure_len = secure_code.end - secure_code.start;
+        let rounded_secure = rounded_secure_start
+            ..rounded_secure_start
+                .checked_add(secure_len)
+                .ok_or(Error::Firmware)?;
         let overlaps = |a: &Range<u32>, b: &Range<u32>| a.start < b.end && b.start < a.end;
         if overlaps(&non_secure_code, &rounded_secure)
             || overlaps(&non_secure_code, &dmem)
@@ -645,6 +654,45 @@ mod tests {
             fw.boot_descriptor(0xffff_ffff_ffff_fc00, &mut desc).err(),
             Some(Error::Placement),
             "image_address + image_size() overflowing u64 must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 10
+    /// parse rejects when the rounded secure segment (start rounded up to 0x100, measured with
+    /// its original length as `boot_descriptor` encodes it) spills into dmem even though the
+    /// unshifted end (`secure_code.end`) alone would not overlap it.
+    #[test]
+    fn parse_rejects_rounded_secure_tail_overlapping_dmem() {
+        let (mut uc, bl) = fixture();
+        uc[60..64].copy_from_slice(&384u32.to_le_bytes()); // non_secure = 0..384
+        uc[64..68].copy_from_slice(&900u32.to_le_bytes()); // dmem start 900
+        uc[68..72].copy_from_slice(&500u32.to_le_bytes()); // dmem 900..1400
+        uc[76..80].copy_from_slice(&384u32.to_le_bytes()); // secure start 384 -> rounded 512
+        uc[80..84].copy_from_slice(&512u32.to_le_bytes()); // secure len 512 -> measured 512..1024
+        uc[84..88].copy_from_slice(&1000u32.to_le_bytes()); // signature inside dmem (1000+16<=1400)
+                                                            // secure_code.end = 896 does not reach dmem (900..), but the measured tail [896, 1024) does.
+        assert_eq!(
+            AcrFirmware::parse(&uc, &bl).err(),
+            Some(Error::Firmware),
+            "rounded secure tail [secure_code.end, rounded_start + len) overlapping dmem must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 11
+    /// The measured rounded span ending exactly at dmem.start is still accepted: the boundary is
+    /// tight, not over-tightened into rejecting merely-adjacent segments.
+    #[test]
+    fn parse_accepts_rounded_secure_exactly_adjacent_to_dmem() {
+        let (mut uc, bl) = fixture();
+        uc[60..64].copy_from_slice(&384u32.to_le_bytes()); // non_secure = 0..384
+        uc[64..68].copy_from_slice(&1024u32.to_le_bytes()); // dmem start 1024
+        uc[68..72].copy_from_slice(&400u32.to_le_bytes()); // dmem 1024..1424
+        uc[76..80].copy_from_slice(&384u32.to_le_bytes()); // secure start 384 -> rounded 512
+        uc[80..84].copy_from_slice(&512u32.to_le_bytes()); // secure len 512 -> measured 512..1024
+        uc[84..88].copy_from_slice(&1100u32.to_le_bytes()); // signature inside dmem (1100+16<=1424)
+        assert!(
+            AcrFirmware::parse(&uc, &bl).is_ok(),
+            "rounded secure ending exactly at dmem.start (1024) must not count as overlap"
         );
     }
 }
