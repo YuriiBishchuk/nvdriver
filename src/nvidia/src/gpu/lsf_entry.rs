@@ -282,39 +282,17 @@ impl<'a> Entry<'a> {
     pub fn has_boot_descriptor(&self) -> bool {
         matches!(self.format, Format::Loader(_))
     }
-    /// Both placement branches of043236. A loader client gets a separate
-    /// 256-byte bootloader-data area after its image; a segment-table client
-    /// keeps the bootloader data inside the image and reserves nothing.
+    /// Both placement branches of043236, sharing the one implementation
+    /// [`Placement::calculate`]: a loader client (embedded offset `None`) gets
+    /// a separate 256-byte bootloader-data area after its image; a
+    /// segment-table client keeps the bootloader data inside the image and
+    /// reserves nothing.
     pub fn place(&mut self, cursor: u32) -> Result<Placement, Error> {
-        let lsb_offset = align(cursor, 256)?;
-        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
-        let image_end = image_offset
-            .checked_add(self.image_bytes)
-            .ok_or(Error::Overflow)?;
-        let placement = match self.format {
-            Format::Loader(_) => {
-                let bootloader_data_offset = align(image_end, 256)?;
-                let next_offset = bootloader_data_offset
-                    .checked_add(256)
-                    .ok_or(Error::Overflow)?;
-                Placement {
-                    lsb_offset,
-                    image_offset,
-                    bootloader_data_offset,
-                    next_offset,
-                    span_bytes: next_offset - image_offset,
-                }
-            }
-            Format::Segments(segments) => Placement {
-                lsb_offset,
-                image_offset,
-                bootloader_data_offset: image_offset
-                    .checked_add(segments.bootloader_data_offset)
-                    .ok_or(Error::Overflow)?,
-                next_offset: image_end,
-                span_bytes: self.image_bytes,
-            },
+        let embedded = match self.format {
+            Format::Loader(_) => None,
+            Format::Segments(segments) => Some(segments.bootloader_data_offset),
         };
+        let placement = Placement::calculate(cursor, self.image_bytes, embedded)?;
         self.placement = Some(placement);
         Ok(placement)
     }
