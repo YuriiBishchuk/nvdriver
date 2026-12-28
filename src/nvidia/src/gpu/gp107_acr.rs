@@ -213,6 +213,11 @@ impl<'a> AcrFirmware<'a> {
         if image_address & 0xff != 0 {
             return Err(Error::Placement);
         }
+        // The whole image window must stay inside the u64 address space; the per-field DMA
+        // additions below only cover dmem.start, not the image top.
+        image_address
+            .checked_add(self.image_size() as u64)
+            .ok_or(Error::Placement)?;
         let data_address = image_address
             .checked_add(u64::from(self.dmem.start))
             .ok_or(Error::Placement)?;
@@ -537,6 +542,22 @@ mod tests {
             w(72),
             fw.dmem().end - fw.dmem().start,
             "dmem size at offset 72"
+        );
+    }
+
+    // -------------------------------------------------------------------------- 7
+    /// boot_descriptor rejects when image_address + image_size() overflows u64.
+    #[test]
+    fn boot_descriptor_rejects_image_span_overflow() {
+        let (uc, bl) = fixture();
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse");
+        let mut desc = [0u8; 76];
+        // dmem.start = 512 (0x200); data_address = 0xffff_ffff_ffff_fc00 + 0x200 = no overflow.
+        // But image_size() = 2048 (0x800); image_address + 0x800 overflows.
+        assert_eq!(
+            fw.boot_descriptor(0xffff_ffff_ffff_fc00, &mut desc).err(),
+            Some(Error::Placement),
+            "image_address + image_size() overflowing u64 must be rejected"
         );
     }
 
