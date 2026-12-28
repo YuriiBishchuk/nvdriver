@@ -550,38 +550,65 @@ pub fn engines_v1(
 /// Engine list returned by the NVIDIA driver on the GP107 boards that expose four copy engines
 /// (Quadro P2000 Mobile, GTX 1050 / 1050 Ti incl. the GP107M `10de:1c8c`, Quadro P620). Derived
 /// from the `wt-gp107m-gr-port` four-copy-engine path; the `10de:1c8c` board capture is evidenced
-/// in nvdriver/nvdriver#2145 (comment 8143213740, @faroque-sm).
+/// in nvdriver/nvdriver#2145 (comment 8143213740, @faroque-sm), captured on stock 580.196.07.
 /// The nine engine IDs the NVIDIA driver reports on the four-copy GP107 boards, in `GET_ENGINES`
 /// order. Shared by the v2 inline list ([`gp107_four_copy_engine_list`]) and the legacy
 /// `0x20800123` handler ([`gp107_four_copy_engines_v1`]).
 pub(crate) const GP107_FOUR_COPY_ENGINES: [u32; 9] =
     [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
 
-pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8]) -> NvStatus {
+/// The logical copy engines the captured boards advertise, i.e. `NV2080_ENGINE_TYPE_COPY0..COPY3`
+/// (`0x9..0xc` of [`GP107_FOUR_COPY_ENGINES`]), which are LCE0 through LCE3.
+pub(crate) const GP107_FOUR_COPY_LCE_MASK: u32 = 0x0f;
+
+/// The IDs of [`GP107_FOUR_COPY_ENGINES`] an engine list may carry when the copy-engine state
+/// reports the LCE bits of `present`: every non-copy ID stays, and a copy ID stays only while the
+/// logical copy engine behind it has a physical engine, so `GET_ENGINES` never names an engine
+/// whose [`CeMapping::pce_mask_for_lce`] is empty and `GET_CE_PCE_MASK` would refuse.
+pub(crate) fn gp107_four_copy_engine_ids(
+    present: u32,
+) -> ([u32; GP107_FOUR_COPY_ENGINES.len()], usize) {
+    let mut ids = [0u32; GP107_FOUR_COPY_ENGINES.len()];
+    let mut count = 0usize;
+    for &engine in &GP107_FOUR_COPY_ENGINES {
+        let backed = match engine {
+            9..=12 => present & (1 << (engine - 9)) != 0,
+            _ => true,
+        };
+        if backed {
+            ids[count] = engine;
+            count += 1;
+        }
+    }
+    (ids, count)
+}
+
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], present: u32) -> NvStatus {
+    use crate::le::idx::put_u32;
+
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[..4].copy_from_slice(&(GP107_FOUR_COPY_ENGINES.len() as u32).to_le_bytes());
-    for (word, &engine) in params[4..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(GP107_FOUR_COPY_ENGINES.iter())
-    {
-        // hygiene-allow: black_box (keeps the per-engine writes from collapsing into a memcpy
-        // that the kernel build of this crate does not link)
-        *word = core::hint::black_box(engine).to_le_bytes();
+    let (ids, count) = gp107_four_copy_engine_ids(present);
+    put_u32(params, 0, count as u32);
+    for (index, &engine) in ids[..count].iter().enumerate() {
+        put_u32(params, 4 + 4 * index, engine);
     }
     status::OK
 }
 
 /// The legacy `0x20800123` `NV2080_CTRL_CMD_GPU_GET_ENGINES` answer for the four-copy GP107
-/// boards: the same nine engine IDs as [`gp107_four_copy_engine_list`], but in the v1 wire format
-/// (a 16-byte parameter block whose word at offset 8 is a pointer into a separate list buffer),
-/// which [`engines_v1`] produces. Routing `CMD_GPU_0123` through the inline v2 writer instead
-/// would overwrite the caller's parameter block with the wrong layout.
-pub(crate) fn gp107_four_copy_engines_v1(params: &mut [u8], nested: &mut [u8]) -> NvStatus {
-    engines_v1(GP107_FOUR_COPY_ENGINES.iter().copied(), params, nested)
+/// boards: the same engine IDs as [`gp107_four_copy_engine_list`] for this `present` mask, but in
+/// the v1 wire format (a 16-byte parameter block whose word at offset 8 is a pointer into a
+/// separate list buffer), which [`engines_v1`] produces. Routing `CMD_GPU_0123` through the inline
+/// v2 writer instead would overwrite the caller's parameter block with the wrong layout.
+pub(crate) fn gp107_four_copy_engines_v1(
+    params: &mut [u8],
+    nested: &mut [u8],
+    present: u32,
+) -> NvStatus {
+    let (ids, count) = gp107_four_copy_engine_ids(present);
+    engines_v1(ids[..count].iter().copied(), params, nested)
 }
 
 #[cfg(test)]
@@ -591,7 +618,10 @@ mod tests {
     #[test]
     fn gp107_four_copy_engine_list_reports_nine_engines() {
         let mut block = [0xa5u8; ENGINES_BYTES];
-        assert_eq!(gp107_four_copy_engine_list(&mut block), status::OK);
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut block, GP107_FOUR_COPY_LCE_MASK),
+            status::OK
+        );
         let word = |i: usize| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
         assert_eq!(word(0), 9);
         assert_eq!(
@@ -614,7 +644,7 @@ mod tests {
     fn gp107_four_copy_engine_list_refuses_short_buffer() {
         let mut small = [0u8; ENGINES_BYTES - 1];
         assert_eq!(
-            gp107_four_copy_engine_list(&mut small),
+            gp107_four_copy_engine_list(&mut small, GP107_FOUR_COPY_LCE_MASK),
             status::INVALID_PARAM_STRUCT
         );
     }
@@ -626,7 +656,7 @@ mod tests {
         let mut params = [0u8; 16];
         let mut nested = [0u8; 4 * 9];
         assert_eq!(
-            gp107_four_copy_engines_v1(&mut params, &mut nested),
+            gp107_four_copy_engines_v1(&mut params, &mut nested, GP107_FOUR_COPY_LCE_MASK),
             status::OK
         );
         assert_eq!(
@@ -634,6 +664,53 @@ mod tests {
             9,
             "legacy CMD_GPU_0123 count must be nine"
         );
+    }
+
+    #[test]
+    fn gp107_four_copy_engine_ids_drop_an_unbacked_copy_id() {
+        // An LCE with no physical engine has an empty `pce_mask_for_lce`, so `GET_CE_PCE_MASK`
+        // refuses it: the engine lists must not name it either.
+        let (ids, count) = gp107_four_copy_engine_ids(0x0d);
+        let expected = [0x1u32, 0x9, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
+        assert_eq!(count, 8);
+        assert_eq!(
+            &ids[..count],
+            &expected[..],
+            "COPY1 (0xa) goes with its LCE"
+        );
+
+        // The v2 inline list reports the same count and IDs and leaves the words past them.
+        let mut block = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut block, 0x0d), status::OK);
+        let word =
+            |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
+        assert_eq!(word(0), 8);
+        for (index, &engine) in expected.iter().enumerate() {
+            assert_eq!(word(1 + index), engine, "engine {index}");
+        }
+        assert_eq!(word(9), 0xa5a5_a5a5, "no engine past the list");
+
+        // The legacy request keeps the v1 layout: the count in the block, the IDs in the list.
+        let mut params = [0u8; 16];
+        params[..4].copy_from_slice(&9u32.to_le_bytes());
+        params[8..].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        let mut nested = [0xa5u8; 4 * 9];
+        assert_eq!(
+            gp107_four_copy_engines_v1(&mut params, &mut nested, 0x0d),
+            status::OK
+        );
+        assert_eq!(u32::from_le_bytes(params[..4].try_into().unwrap()), 8);
+        let listed =
+            |index: usize| u32::from_le_bytes(nested[4 * index..4 * index + 4].try_into().unwrap());
+        for (index, &engine) in expected.iter().enumerate() {
+            assert_eq!(listed(index), engine, "list {index}");
+        }
+        assert_eq!(listed(8), 0xa5a5_a5a5, "it writes no more than those");
+
+        // No LCE backed: every non-copy engine stays, every copy ID goes.
+        let bare = [0x1u32, 0x13, 0x1b, 0x22, 0x26];
+        let (ids, count) = gp107_four_copy_engine_ids(0);
+        assert_eq!(&ids[..count], &bare[..]);
     }
 
     #[test]
