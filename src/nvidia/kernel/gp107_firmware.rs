@@ -212,6 +212,7 @@ pub(crate) unsafe fn prepare(
 const PRAMIN_WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
 const WPR_INDEX: u32 = 0x10_0cd4;
+const VPR_INDEX: u32 = 0x10_0cd0;
 const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
 const GRAPHICS_VA: u64 = 0x400000;
@@ -670,6 +671,64 @@ fn run_falcon_bootloader(
         unsafe { nv_rs_os_schedule_tick() };
     }
     Err(-110)
+}
+
+/// Slice 3k diagnostic (read-only): replay the exact selector
+/// save/read/restore sequence of `wpr_bounds` and note the four raw
+/// pre-mask words at `base`, `base` + 1 ... `base` + 3. Emitting these
+/// notes does not alter control flow in any way.
+pub(crate) fn note_wpr_raw(guard: &mut LockedGpuRegisters, base: u32) {
+    let pci = guard.pci_token();
+    let original = match read_pri_status(guard, WPR_INDEX) {
+        Ok(value) => value & 0xf,
+        Err(_) => return,
+    };
+    for (slot, word) in [(2u32, 0u32), (3, 1), (4, 2), (5, 3)] {
+        if guard.write(WPR_INDEX, slot).is_err() {
+            break;
+        }
+        if let Ok(value) = read_pri_status(guard, WPR_INDEX) {
+            unsafe { nv_rs_bringup_note(pci, base + word, value) };
+        }
+    }
+    let _ = guard.write(WPR_INDEX, original);
+}
+
+/// Task-B n20 diagnostic (read-only): replay the self-indexed VPR_INFO
+/// (0x100cd0) selector protocol of `nvdec_hs_run::vpr_index` (write the
+/// selector, read back until the low two bits echo it) and return the raw
+/// word. The last value read is returned even when the echo never matches,
+/// so the observation never fails the boot; the caller emits it as
+/// `NOTE_VPR_BEFORE` + index (nvdec_bringup.rs:64).
+pub(crate) fn vpr_word(guard: &mut LockedGpuRegisters, index: u32) -> u32 {
+    let mut word = u32::MAX;
+    for _ in 0..8 {
+        if guard.write(VPR_INDEX, index).is_err() {
+            break;
+        }
+        match read_pri_status(guard, VPR_INDEX) {
+            Ok(value) => {
+                word = value;
+                if value & 3 == index {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    word
+}
+
+/// Task-B n21 diagnostic (read-only): note the three raw `vpr_word` selector
+/// words at `base`, `base` + 1 and `base` + 2, the codes `nvdec_bringup` uses
+/// for the same registers (nvdec_bringup.rs:64-65). Used to bracket the GP10x
+/// VPR scrubber of PR #3531 so a single boot shows the armed -> cleared
+/// transition. Emitting these notes does not alter control flow in any way.
+pub(crate) fn note_vpr_raw(guard: &mut LockedGpuRegisters, base: u32) {
+    let pci = guard.pci_token();
+    for index in 0..3 {
+        unsafe { nv_rs_bringup_note(pci, base + index, vpr_word(guard, index)) };
+    }
 }
 
 fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
@@ -1861,10 +1920,12 @@ impl ActiveAcrCycle {
         }
 
         let before = wpr_bounds(aperture.guard)?;
-        if before
-            .iter()
-            .any(|&(lo, hi)| hi >= lo && (hi != 0 || lo != 0))
-        {
+        // Stock gates the signed load on WPR1 alone (`acr_unload::region_set`,
+        // 0x100cd4 sel 2/3); avoid_protected() still rejects any WPR2 overlap.
+        let (lo, hi) = before[0];
+        if hi >= lo && (hi != 0 || lo != 0) {
+            // Slice 3k: dump the raw selector words behind the refusal.
+            note_wpr_raw(aperture.guard, 0x4c47_0036);
             return Err(-16);
         }
         avoid_protected(aperture.guard, shadow, end)?;
@@ -2115,6 +2176,11 @@ fn start_acr_transaction(
         return Err(-5);
     }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
+    // Task-B n20 logged the raw 0x100cd0 selector words here because this
+    // branch had no scrubber. Task-B n21 cherry-picks PR #3531's GP10x VPR
+    // scrubber, and those codes now belong to the snapshot bracketing it
+    // (adapter_start.rs, around `scrub_protected_video`); emitting them here
+    // too would give one boot two sources for the same note code.
     let channel = ScratchChannel::locate(aperture.guard, scratch)?;
     let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
     // The idle check in locate precedes the Pascal GR and FIFO reset.
