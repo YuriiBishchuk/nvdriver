@@ -325,6 +325,14 @@ impl CeMapping {
         arch: [u32; 3],
         values: &[u32; PCE_COUNT + GRCE_COUNT],
     ) -> Option<Self> {
+        // When every PCE/GRCE word this map is built from is unreadable (`0xbadf10xx`), the
+        // decoder would fall back to the generic GP107 default (0x05), which drops LCE1/LCE3 and
+        // publishes a `Loaded` mask narrower than the four copy engines the board advertises.
+        // Return `None` instead so attach stays in `CeState::Unknown`, the documented 0x0f
+        // fallback applies, and a later register read can retry the mapping (CodeRabbit 5076036258).
+        if Self::words_read(arch, values) == 0 {
+            return None;
+        }
         // Physical PCE count is unchanged; only the logical CE count (`max_lce`) widens to four.
         let (pce_count, _) = Self::pce_window(arch);
         Self::decode_partial_pce(arch, values, pce_count, 4)
@@ -726,6 +734,38 @@ mod tests {
             mapping.pce_mask_for_lce(3),
             0,
             "CE3 PCE mask must be non-zero when a PCE word selects LCE3"
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_mapping_is_none_when_every_word_is_unreadable() {
+        // A board whose PCE/GRCE registers all return the bus's `0xbadf10xx` "did not answer"
+        // pattern must not fall back to the generic GP107 default (0x05, dropping LCE1/LCE3):
+        // `None` keeps attach in `CeState::Unknown` so the documented 0x0f fallback applies and a
+        // later read can retry (CodeRabbit 5076036258).
+        let arch = [0x130u32, 7, 0];
+        let unreadable = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+        assert!(
+            unreadable.iter().copied().all(register_unreadable),
+            "0xbadf10xx is a PRI-fault word"
+        );
+        assert_eq!(
+            CeMapping::words_read(arch, &unreadable),
+            0,
+            "no relevant mapping word is readable"
+        );
+        assert!(
+            CeMapping::gp107_four_copy_mapping(arch, &unreadable).is_none(),
+            "all-unreadable registers must leave the mapping unknown, not a 0x05 default"
+        );
+
+        // A single readable word still decodes, so a partially readable window is preserved.
+        let mut partial = unreadable;
+        partial[0] = 3;
+        assert_ne!(CeMapping::words_read(arch, &partial), 0);
+        assert!(
+            CeMapping::gp107_four_copy_mapping(arch, &partial).is_some(),
+            "one readable PCE word must still decode"
         );
     }
 

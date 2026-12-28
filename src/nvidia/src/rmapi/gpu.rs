@@ -3852,11 +3852,24 @@ impl GpuFacts {
         match self.ce {
             CeState::NotLoaded | CeState::Invalidated => 0,
             CeState::Unknown => kernel_ce::GP107_FOUR_COPY_LCE_MASK,
-            CeState::Loaded(mapping) => kernel_ce::GP107_FOUR_COPY_LCE_MASK & !mapping.stubbed(),
+            CeState::Loaded(mapping) => {
+                // `stubbed()` counts a shared GRCE as backed without checking its target, so a
+                // selector pointing at an LCE no PCE selects advertised an engine whose
+                // `GET_CE_PCE_MASK` answers 0. Keep only LCEs a PCE actually backs, so the
+                // engine lists and the mask query stay identical (CodeRabbit 5077085608).
+                let backed = (0..4usize)
+                    .filter(|&lce| mapping.pce_mask_for_lce(lce) != 0)
+                    .fold(0u32, |mask, lce| mask | 1 << lce);
+                kernel_ce::GP107_FOUR_COPY_LCE_MASK & !mapping.stubbed() & backed
+            }
         }
     }
     fn gp107_copy_report_ready(&self) -> bool {
-        self.display_fuse.is_some() && self.gp107_copy_present() != 0
+        // A `Loaded` mapping is reportable even when it backs zero LCEs (the engine lists then
+        // carry only the non-copy engines), and `Unknown` keeps the documented 0x0f fallback; only
+        // `NotLoaded`/`Invalidated` refuse. Keying on `gp107_copy_present() != 0` instead conflated
+        // an empty `Loaded` mapping with those two refusals (review 6532997137 item 2).
+        self.display_fuse.is_some() && matches!(self.ce, CeState::Loaded(_) | CeState::Unknown)
     }
     /// `_nv030823rm`: architecture, implementation and revision from PMC_BOOT_0.
     pub fn arch(&self) -> [u32; 3] {
@@ -18317,6 +18330,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
+            // An all-unreadable CE window on a four-copy GP107 board keeps the state `Unknown`
+            // (CodeRabbit 5076036258), and `gp107_copy_present` then advertises the captured
+            // CE0..CE3. Falling through to the generic table in `ctrl_ext3` answered
+            // `GET_CE_PCE_MASK` from the GV100 crossbar, whose LCE3 mask `0x102` names a PCE8
+            // that does not exist in GP107's three-PCE window. Keep the queryable set identical
+            // to the advertised one: each of the four fallback engines answers with exactly one
+            // in-window PCE, every other engine stays refused (CodeRabbit 5077085626).
+            ctrl_ext3::CMD_CE_2A02
+                if gpu.ce == CeState::Unknown && gpu.swept && gpu.has_gp107_four_copy_engines() =>
+            {
+                if params.len() < 8 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let eng = get(params, 0);
+                if !(9..29).contains(&eng) {
+                    return status::INVALID_ARGUMENT;
+                }
+                let lce = eng - 9;
+                if kernel_ce::GP107_FOUR_COPY_LCE_MASK & (1 << lce) == 0 {
+                    return status::NOT_SUPPORTED;
+                }
+                // CR 5077774845: GP107 has three physical copy engines (bits `0..2`, mask `0x07`).
+                // The four-LCE Unknown-state fallback lets logical engines share physical engines
+                // so LCE3 maps back to PCE0 via modulo rather than naming a nonexistent PCE3.
+                put(params, 4, 1u32 << (lce % 3));
+                status::OK
+            }
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
                     return status::INVALID_ARGUMENT;
@@ -18338,19 +18378,41 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::NOT_SUPPORTED;
                 }
                 let present = gpu.gp107_copy_present();
-                // A state that backs none of the four engines has nothing to advertise; the
-                // general handler gives the reply that matches `GET_CE_PCE_MASK` for it:
-                // NOT_SUPPORTED before the load, INVALID_STATE after a failed refresh.
+                // A state that backs none of the four engines has nothing to advertise, so it must
+                // refuse the way `GET_CE_PCE_MASK` does: INVALID_STATE after a failed refresh,
+                // NOT_SUPPORTED otherwise. Falling through to `ce_all_caps_loaded` instead let a
+                // valid `Loaded` map that backs zero LCEs (review 6532997137 item 2) borrow the
+                // general Pascal handler's generic GP107 default, which reports 0x05 and names
+                // CE0/CE2 this state does not back.
                 if present == 0 {
-                    return ce_all_caps_loaded(gpu, params);
+                    return match gpu.ce {
+                        CeState::Invalidated => status::INVALID_STATE,
+                        _ => status::NOT_SUPPORTED,
+                    };
                 }
                 let Some(reply) = params.get_mut(..136) else {
                     return status::INVALID_PARAM_STRUCT;
                 };
                 clear(reply);
                 // NVIDIA reports two shared graphics CEs and two bidirectional async CEs, each on
-                // its own caps word, and only for the engines the published state backs.
-                let caps = [0x03e3u16, 0x03e3, 0x03e0, 0x03e0];
+                // its own caps word, and only for the engines the published state backs. With a
+                // published mapping the graphics engines carry that mapping's own GRCE shared
+                // bit -- the shape the general GP102..GP108 handler already reports, `0x03e1`
+                // unshared and `0x03e3` shared -- while only the captured `Unknown` fallback
+                // keeps both graphics engines shared (CodeRabbit 5077085618).
+                let caps = match gpu.ce {
+                    CeState::Loaded(mapping) => {
+                        let graphics = |lce| {
+                            if mapping.grce_shared(lce) {
+                                0x03e3
+                            } else {
+                                0x03e1
+                            }
+                        };
+                        [graphics(0), graphics(1), 0x03e0, 0x03e0]
+                    }
+                    _ => [0x03e3u16, 0x03e3, 0x03e0, 0x03e0],
+                };
                 for (lce, &cap) in caps.iter().enumerate() {
                     if present & (1u32 << lce) != 0 {
                         crate::le::idx::put_u16(reply, 2 * lce, cap);
