@@ -131,6 +131,7 @@ pub mod gp106_upload;
 pub mod gp106_wpr;
 pub mod gp107_acr;
 pub mod gp107_sec2;
+pub mod gp107_wpr;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
 pub mod gr_golden;
