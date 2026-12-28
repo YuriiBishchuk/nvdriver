@@ -244,16 +244,18 @@ mod tests {
     /// `drop` — the release `FirmwareFile` owns, which `FirmwareBytes` no longer duplicates.
     #[test]
     fn firmware_bytes_holds_the_blob_until_it_is_dropped() {
-        let firmware = [1u8, 2, 3, 4, 5];
+        // A `static` (not a stack local) so a panicking assertion below cannot leave the
+        // process-global fixture pointing at a dropped stack buffer (review 6533020849).
+        static FIRMWARE: [u8; 5] = [1, 2, 3, 4, 5];
         // SAFETY: the stub keeps the pointer until the next call, which this test owns.
-        unsafe { fixture_firmware_set(firmware.as_ptr(), firmware.len()) };
+        unsafe { fixture_firmware_set(FIRMWARE.as_ptr(), FIRMWARE.len()) };
         let held = fixture_firmware_held();
         // SAFETY: the stub ignores `pci` and serves any NUL-terminated name.
         let blob = unsafe {
             FirmwareBytes::request(core::ptr::null_mut(), b"nvidia-rs/580.178.04/gp10x.fw\0")
         }
         .expect("the fixture serves a name with its NUL");
-        assert_eq!(blob.bytes(), &firmware[..], "the blob comes back unchanged");
+        assert_eq!(blob.bytes(), &FIRMWARE[..], "the blob comes back unchanged");
         assert_eq!(
             fixture_firmware_held(),
             held + 1,
