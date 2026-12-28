@@ -413,15 +413,29 @@ mod tests {
         assert_eq!(controller.command_head, EMEM_BASE + 16);
         // Backpressure: head 0x70, tail 0x10. The wrapped slot at the start
         // would still hold unconsumed bytes (tail - start == 16, not >), so
-        // every poll waits and the send times out without writing.
-        controller.command_head = EMEM_BASE + 0x70;
-        controller.command_tail = EMEM_BASE + 0x10;
+        // every poll waits and the send times out without writing. Use a fresh
+        // controller: the preceding successful send already populated the command
+        // and marker slots, so reusing it would hide repeated identical writes
+        // (CodeRabbit 5077454907).
+        let mut bp = Sec2::new();
+        bp.command_head = EMEM_BASE + 0x70;
+        bp.command_tail = EMEM_BASE + 0x10;
+        let mem_before = bp.memory;
+        let head_before = bp.command_head;
         let mut waits = 0usize;
         assert_eq!(
-            queues.send(&mut controller, &command, 3, || waits += 1),
+            queues.send(&mut bp, &command, 3, || waits += 1),
             Err(Error::Timeout)
         );
         assert_eq!(waits, 3, "every poll backed off instead of writing");
+        assert_eq!(
+            &bp.memory, &mem_before,
+            "backpressure leaves memory unchanged"
+        );
+        assert_eq!(
+            bp.command_head, head_before,
+            "backpressure leaves CMD_HEAD unchanged"
+        );
     }
 
     #[test]
