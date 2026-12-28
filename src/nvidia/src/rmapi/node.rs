@@ -3371,9 +3371,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     pte_kind,
                     plan.virt_kind,
                 ) {
-                    engine.map_space_sysmem_with_flags(
+                    engine.map_space_sysmem_with_flags_for_space(
                         plan.gpu,
                         plan.space_pdb,
+                        plan.space_id,
                         plan.va_aligned,
                         pages,
                         plan.mem_off_aligned / 0x1000,
@@ -3403,9 +3404,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     pte_kind,
                     plan.virt_kind,
                 ) {
-                    engine.map_space_sysmem_with_flags(
+                    engine.map_space_sysmem_with_flags_for_space(
                         plan.gpu,
                         plan.space_pdb,
+                        plan.space_id,
                         plan.va_aligned,
                         pages,
                         plan.mem_off_aligned / 0x1000,
@@ -3444,9 +3446,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         ..
                     } = backing
                     {
-                        engine.map_space_vram_with_flags(
+                        engine.map_space_vram_with_flags_for_space(
                             plan.gpu,
                             plan.space_pdb,
+                            plan.space_id,
                             plan.va_aligned,
                             offset.saturating_add(plan.mem_off_aligned),
                             plan.map_len,
@@ -3565,9 +3568,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             return Ok(st);
         }
-        let prep_st = engine.prepare_space_map(
+        let prep_st = engine.prepare_space_map_for_space(
             plan.gpu,
             plan.space_pdb,
+            plan.space_id,
             plan.va_aligned,
             plan.map_len_aligned,
         );
@@ -3602,9 +3606,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             |cur, phys, chunk| {
                 let dst_va = plan.va_aligned.checked_add(cur).ok_or(status::NO_MEMORY)?;
                 let seg_len = chunk.min(plan.map_len.saturating_sub(cur));
-                let st = engine.map_space_vram_with_flags(
+                let st = engine.map_space_vram_with_flags_for_space(
                     plan.gpu,
                     plan.space_pdb,
+                    plan.space_id,
                     dst_va,
                     phys,
                     seg_len,
