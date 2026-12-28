@@ -2,6 +2,11 @@
 //! Decode the GP107 HS ACR firmware format and prepare a local load image.
 //! Format references: Linux v6.8 Nouveau include/nvfw/{acr,fw,hs}.h,
 //! nvkm/falcon/fw.c and nvkm/subdev/acr/gp102.c. This module writes host buffers.
+//! Provenance: the container offsets, descriptor layout and bootstrap command
+//! below come from those public Nouveau sources. They are NOT independently
+//! verified against a 580.178.04 GP107 binary oracle; the local REA tooling
+//! (tools/acr_bootstrap_notes.json and tools/*_acr_*/tool-coverage) derives
+//! other chips only, so no 580.178.04 provenance is claimed here.
 
 use core::ops::Range;
 
@@ -79,11 +84,21 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
-        let signature = |offset| {
-            let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
-            let base = u32_at(code.header, offset)?
-                .checked_add(index)
+        let signature = |base_field| {
+            let region = u32_at(code.header, base_field)?;
+            let region_end = region
+                .checked_add(u32_at(code.header, base_field + 4)?)
                 .ok_or(Error::Firmware)?;
+            let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
+            let base = region.checked_add(index).ok_or(Error::Firmware)?;
+            // The selected 16-byte span must lie inside its *declared*
+            // signature region (the base/length pair in the code header), not
+            // merely inside the firmware container: an out-of-range index
+            // would otherwise read adjacent signature or executable image
+            // bytes.
+            if base.checked_add(16).ok_or(Error::Firmware)? > region_end {
+                return Err(Error::Firmware);
+            }
             slice(ucode, base as usize, 16)
         };
         let signature_offset = u32_at(ucode, u32_at(code.header, 16)? as usize)? as usize;
@@ -175,7 +190,7 @@ impl<'a> AcrFirmware<'a> {
         let output = self.copy_signed_image(debug_device, output)?;
         let descriptor = &mut output[offset..descriptor_end];
         for (offset, value) in fields {
-            descriptor[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(descriptor, offset, value);
         }
         Ok(())
     }
@@ -190,20 +205,16 @@ impl<'a> AcrFirmware<'a> {
         output: &'b mut [u8],
     ) -> Result<&'b mut [u8], Error> {
         let output = output.get_mut(..self.image.len()).ok_or(Error::Output)?;
-        for (byte, source) in output.iter_mut().zip(self.image.iter()) {
-            *byte = core::hint::black_box(*source);
-        }
+        crate::le::idx::copy(output, self.image);
         let signature = if debug_device {
             self.debug
         } else {
             self.production
         };
-        for (byte, source) in output[self.signature_offset..self.signature_offset + signature.len()]
-            .iter_mut()
-            .zip(signature.iter())
-        {
-            *byte = core::hint::black_box(*source);
-        }
+        crate::le::idx::copy(
+            &mut output[self.signature_offset..self.signature_offset + signature.len()],
+            signature,
+        );
         Ok(output)
     }
 
@@ -235,9 +246,7 @@ impl<'a> AcrFirmware<'a> {
         {
             return Err(Error::Firmware);
         }
-        for word in output.as_chunks_mut::<4>().0 {
-            word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
-        }
+        crate::le::idx::zero(output);
         for (offset, value) in [
             (32, 1),
             (36, image_address as u32),
@@ -250,7 +259,7 @@ impl<'a> AcrFirmware<'a> {
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),
         ] {
-            output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(output, offset, value);
         }
         Ok(())
     }
@@ -282,9 +291,12 @@ pub enum BootstrapReplyError {
 /// requests a reset and an interrupt on completion. Wire format reference:
 /// Nouveau Linux v6.8 include/nvfw/sec2.h and nvkm/falcon/cmdq.c.
 pub fn bootstrap_command(falcon: GraphicsFalcon, sequence: u8) -> [u8; 16] {
-    let mut command = [0; 16];
-    command[..4].copy_from_slice(&[8, 16, 3, sequence]);
-    command[12..].copy_from_slice(&falcon.id().to_le_bytes());
+    let mut command = [0u8; 16];
+    command[0] = 8;
+    command[1] = 16;
+    command[2] = 3;
+    command[3] = sequence;
+    crate::le::idx::put_u32(&mut command, 12, falcon.id());
     command
 }
 
@@ -427,6 +439,29 @@ mod tests {
         // Place it before dmem.start (512)
         let (mut uc, bl) = fixture();
         uc[84..88].copy_from_slice(&511u32.to_le_bytes());
+        assert_eq!(AcrFirmware::parse(&uc, &bl).err(), Some(Error::Firmware));
+    }
+
+    // ------------------------------------------------------------------ 3b
+    /// The signature index must keep its 16-byte span inside the *declared*
+    /// signature region, not merely inside the firmware container.
+    #[test]
+    fn parse_rejects_signature_index_outside_declared_region() {
+        // Fixture: production region 92..108, debug region 108..124, and the
+        // shared index word at uc[88..92] (code header idx_ptr = 88).
+        let (uc, bl) = fixture();
+        assert!(
+            AcrFirmware::parse(&uc, &bl).is_ok(),
+            "index 0 keeps both spans inside their regions"
+        );
+        // index 8: the production span 100..116 crosses into the debug
+        // signature although it is deep inside the 2172-byte container.
+        let (mut uc, bl) = fixture();
+        uc[88..92].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(AcrFirmware::parse(&uc, &bl).err(), Some(Error::Firmware));
+        // index 100: the span would land in the executable image bytes.
+        let (mut uc, bl) = fixture();
+        uc[88..92].copy_from_slice(&100u32.to_le_bytes());
         assert_eq!(AcrFirmware::parse(&uc, &bl).err(), Some(Error::Firmware));
     }
 
