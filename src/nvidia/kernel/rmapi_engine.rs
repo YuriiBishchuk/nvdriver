@@ -5704,9 +5704,12 @@ impl LiveEngine {
             if self.flush_tlb_for_root_checked(root).is_err() {
                 return false;
             }
-            if tried.0.push(root).is_none() {
-                return false;
-            }
+            // The `tried` list only suppresses a redundant re-flush of one root shared by
+            // several records; an `ALL_VA | ALL_PDB` invalidate is idempotent, so a failed
+            // push must never abort recovery the GPU has already confirmed (which would keep
+            // the whole restore book, and its backing, pinned under transient OOM). Best-effort,
+            // matching the `roots` dedup sweep further down the teardown.
+            let _ = tried.0.push(root);
         }
         true
     }
@@ -21792,6 +21795,52 @@ mod tests {
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&pte4k_new));
         assert_eq!(eng.free_pt_8k.len(), 1);
+        eng.clear_and_free();
+    }
+
+    /// A root flush the GPU already acknowledged must not be aborted by a failure to allocate
+    /// the temporary `tried` dedup list; doing so would stall already-confirmed recovery and keep
+    /// the whole restore book, and its backing, pinned under transient kernel OOM.
+    #[test]
+    fn quiesced_pte_restore_flush_survives_dedup_list_oom() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        mock.with(|m| m.fail_tlb_flush = false);
+        // Two distinct `AwaitingInvalidation` roots, both different from the caller's own root.
+        for (seq, pdb) in [0x2000_0000u64, 0x2100_0000].into_iter().enumerate() {
+            assert!(eng
+                .failed_pte_restores
+                .push(FailedPteRestore {
+                    pdb,
+                    pdb_vidmem: false,
+                    pde0: 0,
+                    va: 0,
+                    pte_addr: 0,
+                    seq: seq as u64,
+                    state: PteRecoveryState::AwaitingInvalidation,
+                })
+                .is_some());
+        }
+        mock.with(|m| m.tlb_commands.clear());
+        let flushed = UvmPageDirectoryRoot {
+            phys: 0x0a00_0000,
+            vidmem: false,
+        };
+        // Every allocation fails, including the `tried` push that follows a confirmed flush.
+        let progressed = {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.flush_other_pending_pte_restore_roots(flushed)
+        };
+        assert!(
+            progressed,
+            "a hardware-confirmed root flush must not be aborted by a dedup-list OOM"
+        );
+        // The loop kept going past the failed push and invalidated both distinct roots.
+        assert_eq!(
+            mock.with(|m| m.tlb_commands.len()),
+            2,
+            "both pending restore roots must still be invalidated when the dedup list cannot grow"
+        );
         eng.clear_and_free();
     }
 
