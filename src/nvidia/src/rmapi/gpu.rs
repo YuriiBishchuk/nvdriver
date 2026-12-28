@@ -3777,6 +3777,15 @@ impl GpuFacts {
         if let Some(topology) = self.gp104_topology {
             return Some(Stage::Loaded(fuse, !u32::from(topology.present)));
         }
+        if self.has_gp107_four_copy_engines() {
+            // The two board captures expose CE0 through CE3 after KernelCE StateLoad.
+            let present = if self.ce == CeState::NotLoaded {
+                0
+            } else {
+                0x0f
+            };
+            return Some(Stage::Loaded(fuse, !present));
+        }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
@@ -3797,6 +3806,19 @@ impl GpuFacts {
             return None;
         }
         self.class_stage()
+    }
+    /// GP107 boards whose stock capture reports four copy engines (CE0..CE3) after KernelCE
+    /// StateLoad. Derived from the `wt-gp107m-gr-port` four-copy-engine path; `0x1c8c_10de`
+    /// (GTX 1050 Ti Mobile / GP107M) added from the stock capture in nvdriver/nvdriver#2145
+    /// (comment 8143213740, @faroque-sm).
+    fn has_gp107_four_copy_engines(&self) -> bool {
+        matches!(
+            self.pci_device_id,
+            0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1c8c_10de | 0x1cb6_10de
+        ) && matches!(self.arch(), [0x130, 7, _])
+    }
+    fn gp107_copy_report_ready(&self) -> bool {
+        self.display_fuse.is_some() && self.ce != CeState::NotLoaded
     }
     /// `_nv030823rm`: architecture, implementation and revision from PMC_BOOT_0.
     pub fn arch(&self) -> [u32; 3] {
@@ -17726,6 +17748,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, mask);
                 status::OK
             }
+            CMD_CE_ALL_CAPS if gpu.swept && gpu.has_gp107_four_copy_engines() => {
+                if !gpu.gp107_copy_report_ready() {
+                    return status::NOT_SUPPORTED;
+                }
+                clear(params);
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+                put(params, 0, 0x03e3_03e3);
+                put(params, 4, 0x03e0_03e0);
+                put(params, 0x80, 0x0f);
+                status::OK
+            }
             CMD_CE_ALL_CAPS => ce_all_caps_loaded(gpu, params),
             // NV2080_CTRL_CMD_CE_GET_CAPS_V2: one copy engine of the reply above. Stock 580.178.04
             // run offline on GM107, GP102 and GV100; other chips keep the refusal of `ctrl_ext6`.
@@ -18284,10 +18317,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ENGINES | ctrl_ext3::CMD_GPU_0123 => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
+                let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
+                let ready = gpu.gp107_copy_report_ready();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if four_copy_engines {
+                    if !ready {
+                        return status::NOT_SUPPORTED;
+                    }
+                    return kernel_ce::gp107_four_copy_engine_list(params);
                 }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {
@@ -20331,5 +20372,37 @@ mod lowest_indexed_slot_tests {
             },
         ));
         assert_eq!(extents_root_a.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod gp107_four_copy_engine_tests {
+    use super::*;
+
+    // boot0 0x1370_0000 decodes arch [0x130, 7, _] (GP107); 0x1320_0000 decodes [0x130, 2, _] (GP102).
+    #[test]
+    fn gp107m_1c8c_on_pascal_gives_four_copy_engines() {
+        let gpu = GpuFacts::new(0x1370_0000, 0x1c8c_10de, 0x1025_1260, 0xa1);
+        // boot0 0x1370_0000 decodes to a GP107 arch; revision is derived from boot0, not the ctor arg.
+        assert!(matches!(gpu.arch(), [0x130, 7, _]), "arch {:?}", gpu.arch());
+        assert!(gpu.has_gp107_four_copy_engines());
+    }
+
+    #[test]
+    fn other_listed_gp107_ids_qualify() {
+        for id in [0x1cba_10de, 0x1c81_10de, 0x1c82_10de, 0x1cb6_10de] {
+            let gpu = GpuFacts::new(0x1370_0000, id, 0, 0xa1);
+            assert!(gpu.has_gp107_four_copy_engines(), "id {id:#08x}");
+        }
+    }
+
+    #[test]
+    fn wrong_arch_or_unrelated_id_is_not_four_copy() {
+        // Right board id, wrong arch (GP102 -> implementation 2).
+        let gpu = GpuFacts::new(0x1320_0000, 0x1c8c_10de, 0, 0xa1);
+        assert!(!gpu.has_gp107_four_copy_engines());
+        // Right arch, unrelated pci device id (GP102 0x1b06).
+        let gpu = GpuFacts::new(0x1370_0000, 0x1b06_10de, 0, 0xa1);
+        assert!(!gpu.has_gp107_four_copy_engines());
     }
 }

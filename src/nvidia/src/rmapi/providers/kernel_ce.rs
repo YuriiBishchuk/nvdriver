@@ -533,9 +533,64 @@ pub fn engines_v1(
     status::OK
 }
 
+/// Engine list returned by the NVIDIA driver on the GP107 boards that expose four copy engines
+/// (Quadro P2000 Mobile, GTX 1050 / 1050 Ti incl. the GP107M `10de:1c8c`, Quadro P620). Derived
+/// from the `wt-gp107m-gr-port` four-copy-engine path; the `10de:1c8c` board capture is evidenced
+/// in nvdriver/nvdriver#2145 (comment 8143213740, @faroque-sm).
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 9] = [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
+    for (word, &engine) in params[4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(ENGINES.iter())
+    {
+        // hygiene-allow: black_box (keeps the per-engine writes from collapsing into a memcpy
+        // that the kernel build of this crate does not link)
+        *word = core::hint::black_box(engine).to_le_bytes();
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gp107_four_copy_engine_list_reports_nine_engines() {
+        let mut block = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut block), status::OK);
+        let word = |i: usize| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(word(0), 9);
+        assert_eq!(
+            [
+                word(1),
+                word(2),
+                word(3),
+                word(4),
+                word(5),
+                word(6),
+                word(7),
+                word(8),
+                word(9)
+            ],
+            [0x1u32, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26]
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_engine_list_refuses_short_buffer() {
+        let mut small = [0u8; ENGINES_BYTES - 1];
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut small),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
     #[test]
     fn tegra194_keeps_the_legacy_video_engine_list() {
         let mut block = [0xa5; ENGINES_BYTES];
