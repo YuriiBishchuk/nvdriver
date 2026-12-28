@@ -4183,8 +4183,16 @@ mod failed_attach_reads {
 
     fn decoded(chip: (u32, u32), words: &Words) -> CeState {
         let ce: [u32; 11] = core::array::from_fn(|i| words[2 + i]);
-        let arch = GpuFacts::new(chip.0, chip.1, 0, 0xa1).arch();
-        CeState::Loaded(CeMapping::from_registers_for_arch(arch, &ce).unwrap())
+        let facts = GpuFacts::new(chip.0, chip.1, 0, 0xa1);
+        let arch = facts.arch();
+        // Mirror the attach path: the four-copy GP107 boards widen to four logical engines so a
+        // PCE that selects LCE3 is retained.
+        let mapping = if facts.has_gp107_four_copy_engines() {
+            CeMapping::gp107_four_copy_mapping(arch, &ce)
+        } else {
+            CeMapping::from_registers_for_arch(arch, &ce)
+        };
+        CeState::Loaded(mapping.unwrap())
     }
 
     /// The first open publishes a default or a partial map. A retry that reads more of the window replaces it,
