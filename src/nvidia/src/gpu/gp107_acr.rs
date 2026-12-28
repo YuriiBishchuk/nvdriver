@@ -3,6 +3,7 @@
 //! Format references: Linux v6.8 Nouveau include/nvfw/{acr,fw,hs}.h,
 //! nvkm/falcon/fw.c and nvkm/subdev/acr/gp102.c. This module writes host buffers.
 
+use crate::le::{get, idx};
 use core::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +32,7 @@ struct Container<'a> {
 }
 
 fn u32_at(data: &[u8], offset: usize) -> Result<u32, Error> {
-    let bytes = slice(data, offset, 4)?;
-    Ok(u32::from_le_bytes(
-        bytes.try_into().map_err(|_| Error::Firmware)?,
-    ))
+    get::u32(data, offset).ok_or(Error::Firmware)
 }
 
 fn slice(data: &[u8], at: usize, size: usize) -> Result<&[u8], Error> {
@@ -199,7 +197,7 @@ impl<'a> AcrFirmware<'a> {
         let output = self.copy_signed_image(debug_device, output)?;
         let descriptor = &mut output[offset..descriptor_end];
         for (offset, value) in fields {
-            descriptor[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            idx::put_u32(descriptor, offset, value);
         }
         Ok(())
     }
@@ -214,20 +212,16 @@ impl<'a> AcrFirmware<'a> {
         output: &'b mut [u8],
     ) -> Result<&'b mut [u8], Error> {
         let output = output.get_mut(..self.image.len()).ok_or(Error::Output)?;
-        for (byte, source) in output.iter_mut().zip(self.image.iter()) {
-            *byte = core::hint::black_box(*source);
-        }
+        idx::copy(output, self.image);
         let signature = if debug_device {
             self.debug
         } else {
             self.production
         };
-        for (byte, source) in output[self.signature_offset..self.signature_offset + signature.len()]
-            .iter_mut()
-            .zip(signature.iter())
-        {
-            *byte = core::hint::black_box(*source);
-        }
+        idx::copy(
+            &mut output[self.signature_offset..self.signature_offset + signature.len()],
+            signature,
+        );
         Ok(output)
     }
 
@@ -259,9 +253,7 @@ impl<'a> AcrFirmware<'a> {
         {
             return Err(Error::Firmware);
         }
-        for word in output.as_chunks_mut::<4>().0 {
-            word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
-        }
+        idx::zero(output);
         for (offset, value) in [
             (32, 1),
             (36, image_address as u32),
@@ -274,7 +266,7 @@ impl<'a> AcrFirmware<'a> {
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),
         ] {
-            output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            idx::put_u32(output, offset, value);
         }
         Ok(())
     }
@@ -307,8 +299,8 @@ pub enum BootstrapReplyError {
 /// Nouveau Linux v6.8 include/nvfw/sec2.h and nvkm/falcon/cmdq.c.
 pub fn bootstrap_command(falcon: GraphicsFalcon, sequence: u8) -> [u8; 16] {
     let mut command = [0; 16];
-    command[..4].copy_from_slice(&[8, 16, 3, sequence]);
-    command[12..].copy_from_slice(&falcon.id().to_le_bytes());
+    idx::copy(&mut command[..4], &[8, 16, 3, sequence]);
+    idx::put_u32(&mut command, 12, falcon.id());
     command
 }
 
