@@ -79,6 +79,21 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
+        // Reject pairwise overlap between code/data segments so that prepare_load writing the
+        // region descriptor into DMEM can never land inside executable bytes. Secure code is
+        // measured at its rounded start, which is the offset the hardware actually runs.
+        let rounded_secure_start = secure_code
+            .start
+            .checked_next_multiple_of(0x100)
+            .ok_or(Error::Firmware)?;
+        let rounded_secure = rounded_secure_start..secure_code.end;
+        let overlaps = |a: &Range<u32>, b: &Range<u32>| a.start < b.end && b.start < a.end;
+        if overlaps(&non_secure_code, &rounded_secure)
+            || overlaps(&non_secure_code, &dmem)
+            || overlaps(&rounded_secure, &dmem)
+        {
+            return Err(Error::Firmware);
+        }
         let signature = |offset| {
             let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
             let base = u32_at(code.header, offset)?
@@ -150,7 +165,7 @@ impl<'a> AcrFirmware<'a> {
             return Err(Error::Region);
         }
         let offset = self.dmem.start as usize;
-        let descriptor_end = offset.checked_add(0x23c).ok_or(Error::Firmware)?;
+        let descriptor_end = offset.checked_add(0x278).ok_or(Error::Firmware)?;
         if descriptor_end > self.dmem.end as usize {
             return Err(Error::Firmware);
         }
@@ -213,6 +228,11 @@ impl<'a> AcrFirmware<'a> {
         if image_address & 0xff != 0 {
             return Err(Error::Placement);
         }
+        // The whole image window must stay inside the u64 address space; the per-field DMA
+        // additions below only cover dmem.start, not the image top.
+        image_address
+            .checked_add(self.image_size() as u64)
+            .ok_or(Error::Placement)?;
         let data_address = image_address
             .checked_add(u64::from(self.dmem.start))
             .ok_or(Error::Placement)?;
@@ -565,5 +585,66 @@ mod tests {
                 Err(BootstrapReplyError::UnexpectedReply)
             );
         }
+    }
+
+    // ------------------------------------------------------------------------ 7
+    /// parse rejects overlapping non_secure_code and dmem segments.
+    #[test]
+    fn parse_rejects_overlapping_non_secure_code_and_dmem() {
+        let (mut uc, bl) = fixture();
+        // Expand non_secure_code length so it overlaps dmem (512..1536).
+        // load[4] is at uc[60..64]; change len from 512 to 1536 → non_secure 0..1536
+        uc[60..64].copy_from_slice(&1536u32.to_le_bytes());
+        // non_secure=0..1536 overlaps dmem=512..1536 → must reject
+        assert_eq!(
+            AcrFirmware::parse(&uc, &bl).err(),
+            Some(Error::Firmware),
+            "pairwise overlap between non_secure_code and dmem must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 8
+    /// prepare_load rejects a dmem too short for the full v1 region descriptor (0x278).
+    #[test]
+    fn prepare_load_rejects_dmem_shorter_than_descriptor_v1() {
+        let (mut uc, bl) = fixture();
+        // Shrink dmem len from 1024 to 576 → dmem = 512..1088 (0x240 bytes)
+        // load[12] is at uc[68..72]
+        uc[68..72].copy_from_slice(&576u32.to_le_bytes());
+        // Move secure_code.start to avoid overlap: start=1200 len=256 → 1200..1456 (inside 2048)
+        // load[20] is at uc[76..80]; load[24] is at uc[80..84]
+        uc[76..80].copy_from_slice(&1200u32.to_le_bytes());
+        uc[80..84].copy_from_slice(&256u32.to_le_bytes());
+        // Move signature_offset to fit in the smaller dmem (must be in 512..1088)
+        // signature_offset is at uc[84..88] (read via code.header[16]=84)
+        uc[84..88].copy_from_slice(&600u32.to_le_bytes());
+        // Move prod/debug sig bases to fit: code.header[8]=92 → prod index at uc[92]
+        // code.header[0]=108 → debug index at uc[108]
+        // With index=0: base=92 for prod, base=108 for debug. uc[92..108] = prod, uc[108..124] = debug.
+        // These are within header area (before image starts at 124). OK, but let me leave as-is.
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse with 576-byte dmem");
+        let mut out = vec![0u8; fw.image_size()];
+        // dmem = 512..1088; descriptor_end = 512 + 0x278 = 1144 > 1088 → reject
+        assert_eq!(
+            fw.prepare_load(0, 0x40000, 0x40000, false, &mut out).err(),
+            Some(Error::Firmware),
+            "dmem shorter than 0x278 v1 descriptor must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 9
+    /// boot_descriptor rejects when image_address + image_size() overflows u64.
+    #[test]
+    fn boot_descriptor_rejects_image_span_overflow() {
+        let (uc, bl) = fixture();
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse");
+        let mut desc = [0u8; 76];
+        // dmem.start = 512 (0x200); data_address = 0xffff_ffff_ffff_fc00 + 0x200 = no overflow.
+        // But image_size() = 2048 (0x800); image_address + 0x800 overflows.
+        assert_eq!(
+            fw.boot_descriptor(0xffff_ffff_ffff_fc00, &mut desc).err(),
+            Some(Error::Placement),
+            "image_address + image_size() overflowing u64 must be rejected"
+        );
     }
 }
