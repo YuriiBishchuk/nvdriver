@@ -129,11 +129,42 @@ impl Gp104Topology {
 }
 
 /// The PCE-LCE words of the first copy-engine shim as read from the GPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `PartialEq` is written by hand (element-wise `u32` compare, no bulk slice or
+/// struct equality) because the derived form makes LLVM lower the two
+/// `[u32; _]` fields to a `memcmp` call. A kernel module cannot carry a
+/// `R_X86_64_GOTPCREL memcmp` relocation, so `tools/check_kernel_module.py`
+/// rejects the resulting `nvidia_rs.ko` under `no_unsupported_GOT_relocations`.
+/// The hand-written form is behaviour-identical: all fields compared,
+/// short-circuiting, reflexive/symmetric/transitive (each field uses `u32`
+/// `PartialEq`, so deriving `Eq` is still sound).
+#[derive(Clone, Copy, Debug)]
 pub struct CeMapping {
     pub pce2lce: [u32; PCE_COUNT],
     pub grce: [u32; GRCE_COUNT],
 }
+
+impl PartialEq for CeMapping {
+    fn eq(&self, other: &Self) -> bool {
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            if self.pce2lce[i] != other.pce2lce[i] {
+                return false;
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < GRCE_COUNT {
+            if self.grce[i] != other.grce[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Eq for CeMapping {}
 
 impl CeMapping {
     /// From the values of [`REGISTERS`]. A word with a pattern the bus returns for a
