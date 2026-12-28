@@ -2334,6 +2334,10 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+bool nv_rs_runtime_is_current(void *) { return false; }
+void *nv_rs_rom_buffer_alloc(size_t) { abort(); }
+void nv_rs_rom_buffer_free(void *) { abort(); }
+void nv_rs_copy_owned(void *, const void *, size_t) { abort(); }
 u32 nv_rs_os_context(void) { return 0; }
 void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
 /* Defaults match production `registry_adapter.c`: `NVreg_EnableMSI=1`, no registry strings. */

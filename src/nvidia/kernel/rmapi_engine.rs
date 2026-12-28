@@ -2286,6 +2286,9 @@ pub struct LiveEngine {
     pub gr_ctx_count: usize,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
+    /// Signed GP107 graphics runtime resources retained for the life of the runtime,
+    /// cleared only once the engine is fully retired through the DMA-retirement path.
+    gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -2637,6 +2640,7 @@ impl LiveEngine {
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
+            gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -2778,6 +2782,10 @@ impl LiveEngine {
 
     pub const fn pt_quiescence_unconfirmed(&self) -> bool {
         self.pt_quiescence_unconfirmed
+    }
+
+    pub(crate) fn has_gp107_graphics(&self) -> bool {
+        self.gp107_graphics.is_some()
     }
 
     fn clear_runtime_vecs_preserving_unconfirmed(
@@ -10737,6 +10745,7 @@ impl LiveEngine {
             && !self.fault_ring.off_unconfirmed();
         if retired {
             self.uvm_lifetime = 0;
+            self.gp107_graphics = None;
         }
         retired
     }
@@ -11559,6 +11568,8 @@ impl LiveEngine {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if profile.id.is_kepler() {
             // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
@@ -11577,6 +11588,8 @@ impl LiveEngine {
         {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
         }
+        self.gp107_graphics = graphics.copied();
+        let _ = golden_image;
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -13108,6 +13121,10 @@ impl Engine for LiveEngine {
         }
     }
 
+
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+    }
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
         RamfcPolicy {
             flag_3f9: false,
@@ -14781,13 +14798,15 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
         let ring_unconfirmed =
             |e: &LiveEngine| e.gpu_id == gpu_id && e.fault_ring.off_unconfirmed();
-        if self.pt_quiescence_unconfirmed(gpu_id) || self.engines.iter().any(ring_unconfirmed) {
+        if self.pt_quiescence_unconfirmed(gpu_id) || self.engines.iter().any(ring_unconfirmed) || self.has_unretired_gp107(gpu_id) {
             return Err(-16);
         }
         // A failed retirement retains the binding and GPU identity, but no
@@ -14817,7 +14836,28 @@ impl LiveEnginePool {
             .iter_mut()
             .find(|e| e.available())
             .ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        engine.activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            vram_bytes,
+            vram_probed,
+            graphics,
+            golden_image,
+        )
+    }
+
+    pub fn has_unretired_gp107(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id && !engine.active && engine.has_gp107_graphics()
+        })
+    }
+
+    pub(crate) fn legacy_bar1_retained(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.gpu_id == gpu_id && engine.has_pascal_userd_bar1())
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -15056,6 +15096,7 @@ impl LiveEnginePool {
             engine.free_fault_ring();
             engine.pt_quiescence_unconfirmed = false;
             engine.uvm_lifetime = 0;
+            engine.gp107_graphics = None;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
         }
@@ -16664,6 +16705,13 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
     }
 
+
+    fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).map_or_else(
+            || self.has_unretired_gp107(gpu),
+            |engine| engine.uses_gp107_ramfc(gpu),
+        )
+    }
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.ramfc_policy(gpu),
@@ -19961,7 +20009,7 @@ mod tests {
         let mut pool = Box::new(LiveEnginePool::new());
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None);
             assert_eq!(active, Ok(()));
             // Nothing starts this ring yet, so the test does.
             let engine = &mut pool.engines[0];
@@ -19984,7 +20032,7 @@ mod tests {
     fn start_again(pool: &mut LiveEnginePool, mock: &MockPraminGuard, gp100: bool) -> Result<(), i32> {
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None);
         }
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let (plan, table) = (test_gv100_bar2_plan(), RmTable::new_in());
@@ -20882,7 +20930,7 @@ mod tests {
             let mut pool = LiveEnginePool::new();
             if let Some(chip) = chip {
                 let profile = legacy_hal::chip::profile_for_chip(chip);
-                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None);
                 assert_eq!(active, Ok(()));
             } else {
                 activate_gv100(&mut pool, &mock, &RmTable::new_in());
@@ -24796,7 +24844,7 @@ mod tests {
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
-        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None);
         assert_eq!(activate(&mut pool), Err(-16));
         assert_eq!(pool.engines[0].gpu_id, GPU);
         assert!(!pool.uvm_lifetime_retired(old_lifetime));
@@ -24970,7 +25018,7 @@ mod tests {
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false), Ok(()));
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None), Ok(()));
         assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
         pool.clear_and_free();
     }
@@ -25232,7 +25280,7 @@ mod tests {
         assert_eq!(eng.vram_floor, floor_at_deactivate);
         assert!(!eng.unresolved_pt_detaches.is_empty());
         assert_eq!(
-            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false),
+            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false, None, None),
             Err(-16)
         );
         assert!(!eng.active);
@@ -25247,7 +25295,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Ok(())
         );
         let pool_eng = pool.by_gpu_mut(7).unwrap();
@@ -25268,12 +25316,12 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Err(-16)
         );
         // A different GPU still activates in another pool slot.
         assert_eq!(
-            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Ok(())
         );
         assert!(pool.deactivate_gpu(8));
@@ -25289,7 +25337,7 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let activate = |pool: &mut LiveEnginePool| {
-            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false)
+            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None)
         };
 
         assert_eq!(activate(&mut pool), Ok(()));
@@ -33248,7 +33296,7 @@ mod tests {
             assert_eq!(eng.bar1_ext_dir_end, 5);
             assert_eq!(eng.bar1_ext_bytes, 0x8000_0000);
             assert_eq!(
-                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
                 Err(-16)
             );
         }
@@ -34370,7 +34418,7 @@ mod tests {
         // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
         let mut legacy = LiveEngine::new();
         legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
-        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false);
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false, None, None);
         assert_eq!(err, Err(-12));
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());
@@ -35186,7 +35234,7 @@ mod tests {
         }
         // A Pascal GPU that gets the slot later starts without the list.
         let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false).unwrap();
+        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None).unwrap();
         assert_eq!(e.retired_pages.block_below(top, 0x1000, 0x1000, 0), Some(page));
         pool.clear_and_free();
     }
@@ -36434,7 +36482,7 @@ mod tests {
             for round in 0..2 {
                 if gp104 {
                     let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
-                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None);
                     assert_eq!(active, Ok(()));
                 } else {
                     activate_gv100(&mut pool, &mock, &RmTable::new_in());
@@ -38005,7 +38053,7 @@ mod tests {
                 let eng = &mut pool.engines[0];
                 eng.irq_ctx_slot = 0;
                 assert_eq!(
-                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                     Ok(())
                 );
                 assert!(eng.irq_armed);
@@ -38122,7 +38170,7 @@ mod tests {
                 let slot = &mut pool.engines[0];
                 slot.irq_ctx_slot = 0;
                 assert_eq!(
-                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                     Ok(())
                 );
                 assert!(slot.irq_armed);
@@ -38610,7 +38658,7 @@ mod tests {
             // SAFETY: fail `mask_all` readback on `0x144` during `activate_legacy`.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert_eq!(
-                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
@@ -38638,7 +38686,7 @@ mod tests {
             let mut pascal_eng2 = LiveEngine::new();
             pascal_eng2.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
@@ -38675,7 +38723,7 @@ mod tests {
             let mut pascal_eng3 = LiveEngine::new();
             pascal_eng3.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                 Ok(())
             );
             assert!(pascal_eng3.irq_armed);

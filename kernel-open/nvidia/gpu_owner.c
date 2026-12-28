@@ -1816,6 +1816,12 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
     spin_unlock(&owner->runtime_gr_reset_spin);
 }
 
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci)
+{
+	struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+	return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);

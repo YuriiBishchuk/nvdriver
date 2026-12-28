@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -351,6 +352,11 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// GP107 RAMFC layout uses Pascal CONFIG with no VEID or method buffer.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -363,6 +369,22 @@ pub trait Engine {
     /// failed or implausible read is an error, never a zero time.
     fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+
+    /// Reports whether the signed GP107 graphics owner has allocated this TSG's MAIN.
+    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
+    /// Changes the compute mode of a private GP107 MAIN image after the caller
+    /// has stopped and preempted the resident TSG.
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _mode: ComputePreemptMode,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// A clock of the CPU by its `NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_*`: 1 = OS time (us since the
@@ -1369,6 +1391,10 @@ pub trait RunlistOwner {
     /// for `gpu` (independent of any internal engine-private channel such as Scrub-CE).
     fn has_client_entries(&self, _gpu: u32, _runlist: u32) -> bool {
         false
+    }
+
+    fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
+        None
     }
 }
 
