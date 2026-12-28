@@ -4774,8 +4774,13 @@ impl LiveEngine {
             return false;
         }
         let root_end = root.saturating_add(0x1000);
+        // CR 5077807632: on Pascal a host detach can share the native video root's address
+        // while naming a parent slot outside the native root page.  `on_root_invalidation_confirmed`
+        // is scoped to `built_root` and correctly retains that host detach; the completion check
+        // must use the same identity rule so it does not report the retained host detach as a
+        // still-pending native detach after the native root's own retirement succeeds.
         let is_root_detach = |entry: &UnresolvedPtDetach| {
-            entry.pde3 == root
+            (entry.pde3 == root && entry.pde3_vidmem == native_vidmem)
                 || (entry.parent_entry_phys >= root && entry.parent_entry_phys < root_end)
         };
         // A previous unlink attempt may have failed after a slot clear write that may or may
@@ -27343,6 +27348,84 @@ mod tests {
         eng.clear_and_free();
     }
 
+
+    /// CR 5077807632: the completion check in `retire_native_space_pdb_tree` used an
+    /// address-only `is_root_detach` comparison (`entry.pde3 == root`). On Pascal a host
+    /// `UnresolvedPtDetach` that shares the native video root's pde3 but names a parent slot
+    /// outside the native root page [root, root+0x1000) is correctly retained by the scoped
+    /// confirmation `on_root_invalidation_confirmed(built_root, AbandonedOnly)`. The
+    /// address-only check then saw the retained host record as still pending and returned
+    /// false, preventing cached-root release and quarantined-root rebuild. The pde3 branch
+    /// must compare normalized root identity (aperture included), not just the number.
+    #[test]
+    fn native_root_retirement_completion_check_is_aperture_scoped() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        eng.external_pd_roots
+            .push(ExternalPdRoot {
+                va_space: 1,
+                root: system_root(root),
+                abandoned: false,
+            })
+            .expect("recorded host root");
+        assert!(
+            eng.tlb_root_for_built_pd(root).vidmem,
+            "fixture: engine built root from its own window (native_vidmem = true)"
+        );
+        // A host-aperture quarantine record sharing the native root's pde3 but whose parent
+        // slot falls outside the native root page [root, root+0x1000). `on_root_invalidation_confirmed`
+        // scoped to `built_root` (vidmem=true) will not reclaim this record; the completion
+        // check must likewise not count it as still-pending for the native root's retirement.
+        assert!(
+            eng.unresolved_pt_detaches.reserve_one(),
+            "room for the host fixture record"
+        );
+        let host_parent = root + 0x1_0000; // outside [root, root+0x1000)
+        let host_record = UnresolvedPtDetach {
+            pde3: root,
+            pde3_vidmem: false, // host aperture — does not match native_vidmem=true
+            pde3_index: 0,
+            child_generation: 0,
+            parent_entry_phys: host_parent,
+            child_phys: 0x1_0000,
+            child_bytes: 0x1000,
+            parent_cleared: true,
+            detach_started: true,
+            owns_child_alloc: false,
+            sparse_adopted: false,
+            sparse_adopt_pending: false,
+        };
+        assert!(
+            eng.unresolved_pt_detaches.push(host_record).is_some(),
+            "record fits"
+        );
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.retire_native_space_pdb_tree(root),
+            "CR 5077807632: host-aperture detach sharing pde3 must not block retirement"
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == root && !e.pde3_vidmem && e.parent_entry_phys == host_parent),
+            "the host-aperture record is correctly retained for its own retry"
+        );
+        eng.clear_and_free();
+    }
     /// Review 6522311449 (finding 2): `ensure_native_space_pdb()` maps the three global GR buffers into
     /// the root it just allocated, and that mapper asked the lookup what the new number was. A host
     /// registration sharing the address answered, so the map of the engine's own video directory
