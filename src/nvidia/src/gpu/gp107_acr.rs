@@ -569,6 +569,22 @@ mod tests {
         );
     }
 
+    // -------------------------------------------------------------------------- 7
+    /// boot_descriptor rejects when image_address + image_size() overflows u64.
+    #[test]
+    fn boot_descriptor_rejects_image_span_overflow() {
+        let (uc, bl) = fixture();
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse");
+        let mut desc = [0u8; 76];
+        // dmem.start = 512 (0x200); data_address = 0xffff_ffff_ffff_fc00 + 0x200 = no overflow.
+        // But image_size() = 2048 (0x800); image_address + 0x800 overflows.
+        assert_eq!(
+            fw.boot_descriptor(0xffff_ffff_ffff_fc00, &mut desc).err(),
+            Some(Error::Placement),
+            "image_address + image_size() overflowing u64 must be rejected"
+        );
+    }
+
     // ------------------------------------------------------------------ original
     #[test]
     fn gp107_sec2_checks_falcon_sequence_and_status() {
