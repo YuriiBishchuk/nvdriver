@@ -4587,6 +4587,280 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     }
 }
 
+/// The four-copy GP107 boards advertise only the logical copy engines their CE state backs:
+/// `class_stage`, `CMD_CE_ALL_CAPS`, `GET_ENGINES` v2 and the legacy `0x20800123` read one mask,
+/// so none of them can name an engine whose `GET_CE_PCE_MASK` answer is a refusal.
+#[test]
+fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
+    use super::channel::NoEngine;
+    use super::ctrl_ext3::{CMD_CE_2A02, CMD_GPU_0123};
+
+    const BOOT0: u32 = 0x1370_00a1;
+    const GP107M: u32 = 0x1c8c_10de;
+    const FUSE: DisplayFuse = DisplayFuse { jtag: 0, fuse: 1 };
+    const LIST: u64 = 0x7000_0000;
+    /// The nine IDs of the captured boards; `0x9..=0xc` are the four copy engines.
+    const ENGINE_IDS: [u32; 9] = [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
+
+    /// A swept GP107M `10de:1c8c` with the CE state and display fuse of the case.
+    fn open(ce: CeState, fuse: Option<DisplayFuse>) -> (Box<Node>, Call, [u32; 2], u32) {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        let gpu_id = gpu.card.gpu_id;
+        gpu.card.pci_info.device_id = (GP107M >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(BOOT0, GP107M, 0x1025_1260, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu_id).unwrap();
+        facts.swept = true;
+        facts.display_fuse = fuse;
+        facts.ce = ce;
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.arch(), [0x130, 7, 0xa1], "the board must be a GP107");
+        assert!(
+            facts.has_gp107_four_copy_engines(),
+            "and one of the four-copy captures"
+        );
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        (node, call, [client, subdevice], gpu_id)
+    }
+
+    /// One CE state, with `present` the LCE bits it backs.
+    fn check(name: &str, ce: CeState, fuse: Option<DisplayFuse>, present: u32) {
+        let (mut node, call, handles, gpu_id) = open(ce, fuse);
+        let control = |node: &mut Node, cmd, params: &mut [u8], nested: &mut [u8]| {
+            capability_control(node, &mut NoEngine, &call, handles, cmd, params, nested)
+        };
+        let ready = fuse.is_some() && present != 0;
+
+        // 1. The class stage stubs exactly the LCEs the state does not back. A failed post-switch
+        // snapshot keeps the general all-nine stub; without the display fuse there is no list.
+        let stage = node.gpus.facts(gpu_id).unwrap().class_stage();
+        if let Some(fuse) = fuse {
+            let stubbed = if ce == CeState::Invalidated {
+                0x1ff
+            } else {
+                !present
+            };
+            assert_eq!(
+                stage,
+                Some(class_db::Stage::Loaded(fuse, stubbed)),
+                "{name}: class_stage"
+            );
+        } else {
+            assert_eq!(stage, None, "{name}: no display fuse, no class list");
+        }
+        if let Some(stage) = stage {
+            for lce in 0..4u32 {
+                assert_eq!(
+                    stage.removed(class_db::ENGINE_COPY + lce),
+                    present & (1 << lce) == 0,
+                    "{name}: copy class CE{lce}"
+                );
+            }
+        }
+
+        // 2. `GET_CE_PCE_MASK` agrees: an engine the mask lists is one it gives a PCE for.
+        for lce in 0..4u32 {
+            let mut request = [0u8; 8];
+            request[..4].copy_from_slice(&(9 + lce).to_le_bytes());
+            let before = request;
+            let code = control(&mut node, CMD_CE_2A02, &mut request, &mut []);
+            let backed = match ce {
+                CeState::Loaded(mapping) => mapping.pce_mask_for_lce(lce as usize) != 0,
+                _ => false,
+            };
+            if matches!(ce, CeState::Loaded(_)) {
+                assert_eq!(
+                    backed,
+                    present & (1 << lce) != 0,
+                    "{name}: CE{lce} in the mask"
+                );
+            }
+            let expected = if ce == CeState::Invalidated {
+                status::INVALID_STATE.0
+            } else if backed {
+                0
+            } else if matches!(ce, CeState::Loaded(_)) {
+                status::NOT_SUPPORTED.0
+            } else {
+                // Before the load, or with the window unread: the general handler answers, which
+                // the four-copy path does not change.
+                continue;
+            };
+            assert_eq!(code, expected, "{name}: GET_CE_PCE_MASK CE{lce}");
+            if expected != 0 {
+                assert_eq!(request, before, "{name}: a refusal writes nothing");
+            }
+        }
+
+        // 3. `GET_CE_ALL_CAPS` reports the same mask, and caps only for the engines in it.
+        let expected = if fuse.is_none() {
+            status::NOT_SUPPORTED.0
+        } else if present == 0 {
+            match ce {
+                CeState::Invalidated => status::INVALID_STATE.0,
+                _ => status::NOT_SUPPORTED.0,
+            }
+        } else {
+            0
+        };
+        let mut caps = std::vec![0u8; 136];
+        assert_eq!(
+            control(&mut node, CMD_CE_ALL_CAPS, &mut caps, &mut []),
+            expected,
+            "{name}: GET_CE_ALL_CAPS"
+        );
+        if expected != 0 {
+            return;
+        }
+        assert_eq!(word(&caps, 0x80), present, "{name}: present mask");
+        for lce in 0..4u32 {
+            let at = 2 * lce as usize;
+            let cap = u16::from_le_bytes(caps[at..at + 2].try_into().unwrap());
+            let want = if lce < 2 { 0x03e3 } else { 0x03e0 };
+            assert_eq!(
+                cap,
+                if present & (1 << lce) != 0 { want } else { 0 },
+                "{name}: CE{lce} caps"
+            );
+        }
+        // A block of the wrong size never reaches the handler: `_rmapiRmControl` compares
+        // paramsSize with the control's table size (136 bytes) and refuses with
+        // INVALID_ARGUMENT first, so the handler's own length guard stays belt-and-braces.
+        let mut short = std::vec![0u8; 132];
+        assert_eq!(
+            control(&mut node, CMD_CE_ALL_CAPS, &mut short, &mut []),
+            status::INVALID_ARGUMENT.0,
+            "{name}: a short caps block"
+        );
+
+        // 4. Both `GET_ENGINES` interfaces list the same engines, and only those.
+        let want: std::vec::Vec<u32> = ENGINE_IDS
+            .iter()
+            .copied()
+            .filter(|engine| !(9..=12).contains(engine) || present & (1 << (engine - 9)) != 0)
+            .collect();
+        let mut v2 = std::vec![0u8; kernel_ce::ENGINES_BYTES];
+        assert_eq!(
+            control(&mut node, CMD_ENGINES, &mut v2, &mut []),
+            if ready { 0 } else { status::NOT_SUPPORTED.0 },
+            "{name}: GET_ENGINES v2"
+        );
+        if !ready {
+            return;
+        }
+        let listed: std::vec::Vec<u32> = (0..word(&v2, 0) as usize)
+            .map(|index| word(&v2, 4 + 4 * index))
+            .collect();
+        assert_eq!(listed, want, "{name}: v2 list");
+
+        // The legacy request with a non-null list pointer: count in the 16-byte block, IDs in the
+        // separate list buffer, and the caller's pointer left alone.
+        let mut block = [0u8; 16];
+        block[..4].copy_from_slice(&((want.len() + 1) as u32).to_le_bytes());
+        block[8..].copy_from_slice(&LIST.to_le_bytes());
+        let mut nested = std::vec![0xa5u8; 4 * (want.len() + 1)];
+        assert_eq!(
+            control(&mut node, CMD_GPU_0123, &mut block, &mut nested),
+            0,
+            "{name}: GET_ENGINES v1"
+        );
+        assert_eq!(word(&block, 0) as usize, want.len(), "{name}: v1 count");
+        let legacy: std::vec::Vec<u32> = (0..want.len())
+            .map(|index| word(&nested, 4 * index))
+            .collect();
+        assert_eq!(legacy, want, "{name}: the v1 list matches v2");
+        assert!(
+            nested[4 * want.len()..].iter().all(|&byte| byte == 0xa5),
+            "{name}: v1 writes no more than those"
+        );
+        assert_eq!(
+            &block[8..],
+            &LIST.to_le_bytes()[..],
+            "{name}: v1 keeps the pointer"
+        );
+
+        let mut tight = [0u8; 16];
+        tight[..4].copy_from_slice(&((want.len() - 1) as u32).to_le_bytes());
+        tight[8..].copy_from_slice(&LIST.to_le_bytes());
+        let mut untouched = std::vec![0xa5u8; 4 * want.len()];
+        assert_eq!(
+            control(&mut node, CMD_GPU_0123, &mut tight, &mut untouched),
+            status::BUFFER_TOO_SMALL.0,
+            "{name}: v1 with a short list"
+        );
+        assert!(
+            untouched.iter().all(|&byte| byte == 0xa5),
+            "{name}: a short list changes nothing"
+        );
+
+        // 5. The published class list of the stage loses entries as engines lose their physical
+        // one, and never gains any.
+        if present != 0x0f {
+            let listed_for = |stubbed: u32| -> std::vec::Vec<u32> {
+                let mut table = [0u8; 800];
+                let count = class_db::class_list_for_arch(
+                    [0x130, 7, 0xa1],
+                    class_db::Stage::Loaded(FUSE, stubbed),
+                    200,
+                    &mut table,
+                )
+                .expect("class list") as usize;
+                (0..count).map(|index| word(&table, 4 * index)).collect()
+            };
+            let full = listed_for(!0x0f);
+            let kept = listed_for(!present);
+            assert!(
+                kept.iter().all(|class| full.contains(class)),
+                "{name}: the class list only loses entries"
+            );
+            // `write_class_list` skips a class equal to the previous one, so the engines sharing a
+            // copy class take it out of the list only when the last backed engine is gone; the
+            // invariant that must not diverge from `GET_CE_PCE_MASK` is the per-engine admission
+            // check block 1 pins above.
+            let none = listed_for(!0u32);
+            assert!(
+                none.len() < full.len(),
+                "{name}: with no backed LCE the copy class leaves the list: full {full:?} none {none:?}"
+            );
+        }
+    }
+
+    check(
+        "loaded with four engines",
+        CeState::Loaded(CeMapping::from_present_mask(0x0f, 0)),
+        Some(FUSE),
+        0x0f,
+    );
+    // CE1 has no physical engine: `GET_CE_PCE_MASK` refuses it, so nothing else may name it.
+    check(
+        "loaded with CE1 unbacked",
+        CeState::Loaded(CeMapping::from_present_mask(0x0d, 0)),
+        Some(FUSE),
+        0x0d,
+    );
+    check("invalidated", CeState::Invalidated, Some(FUSE), 0);
+    check("not loaded", CeState::NotLoaded, Some(FUSE), 0);
+    check("unread registers", CeState::Unknown, Some(FUSE), 0x0f);
+    check(
+        "no display fuse",
+        CeState::Loaded(CeMapping::from_present_mask(0x0f, 0)),
+        None,
+        0x0f,
+    );
+}
+
 /// Stock 580.178.04 `_nv057795rm`, its list functions executed offline on a GM107 and a GP102
 /// GPU object after the load stage. Types 0x40 and up name the copy engines a second time.
 #[test]
