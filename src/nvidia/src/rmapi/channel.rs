@@ -7436,6 +7436,15 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
             .flatten()
             .any(|ch| ch.gpu == gpu && ch.runlist == runlist && (ch.on_runlist || ch.bound))
     }
+    fn gp107_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
+        self.groups
+            .iter()
+            .flatten()
+            .find(|entry| entry.gpu == gpu && entry.id == group)
+            // The signed GP107 golden context is programmed with the hardware-safe
+            // CTA boundary preemption; mid-warp CILP is not applied by this path.
+            .map(|_| ComputePreemptMode::Cta)
+    }
 }
 
 #[cfg(test)]
