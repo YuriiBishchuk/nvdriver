@@ -223,8 +223,9 @@ impl Iterator for PraminWindowSpanIter {
 /// The restore is always attempted once `saved` has been read, even if a
 /// window select, data read, or non-zero check fails. A restore that fails
 /// afterwards never replaces that first error: the two are evaluated separately
-/// and combined with `result.and(restore)`, so a caller can still tell "this
-/// range is not zero" from "the window register is stuck".
+/// and combined with `result.and(restore)`, so the first verification error
+/// (selector readback mismatch or non-zero data word — both return `-5`) always
+/// takes precedence over a subsequent restoration error.
 ///
 /// Caller ownership contract: the caller must serialize every PRAMIN selector
 /// access from this save through this restore, because the value written back is
