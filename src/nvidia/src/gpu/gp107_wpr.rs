@@ -68,12 +68,7 @@ fn aligned(value: u32, alignment: u32) -> Result<u32, Error> {
 }
 
 fn word(input: &[u8], offset: usize) -> Result<u32, Error> {
-    let field = input
-        .get(offset..offset.checked_add(4).ok_or(Error::Firmware)?)
-        .ok_or(Error::Firmware)?;
-    Ok(u32::from_le_bytes(
-        field.try_into().map_err(|_| Error::Firmware)?,
-    ))
+    crate::le::get::u32(input, offset).ok_or(Error::Firmware)
 }
 
 fn signed_for(signature: &[u8], id: u32) -> Result<Signature<'_>, Error> {
@@ -230,12 +225,7 @@ fn write_entry(
     let code = img + (client.loader.app_start + client.loader.code_offset) as usize;
     let data = img + (client.loader.app_start + client.loader.data_offset) as usize;
     for (offset, payload) in [img, code, data].into_iter().zip(client.parts.iter()) {
-        for (byte, source) in output[offset..offset + payload.len()]
-            .iter_mut()
-            .zip(payload.iter())
-        {
-            *byte = core::hint::black_box(*source);
-        }
+        crate::le::idx::copy(&mut output[offset..offset + payload.len()], payload);
     }
     entry
         .write_boot_descriptor(
@@ -300,13 +290,11 @@ pub fn compose(
         .checked_add(u64::from(region))
         .ok_or(Error::Placement)?;
     let output = output.get_mut(..region as usize).ok_or(Error::Output)?;
-    for byte in output.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(output);
     let next = write_graphics(fecs, FALCON_FECS, FIRST_LSB, 0, wpr_address, output)?;
     let next = write_graphics(gpccs, FALCON_GPCCS, next, 1, wpr_address, output)?;
     write_sec2(controller, next, wpr_address, output)?;
-    output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    crate::le::idx::put_u32(output, 3 * 24, u32::MAX);
     Ok(region)
 }
 
@@ -342,6 +330,12 @@ mod tests {
         v[desc_off..desc_off + 4].copy_from_slice(&1u32.to_le_bytes());
         v[desc_off + 8..desc_off + 12].copy_from_slice(&24u32.to_le_bytes());
         v[desc_off + 12..desc_off + 16].copy_from_slice(&256u32.to_le_bytes());
+        // Fill the bootloader payload with a nonzero pattern so the compose test can
+        // detect a missing or misplaced parts[0] copy (CodeRabbit 5077458750).
+        let payload = image_start + code_offset;
+        for (i, b) in v[payload..payload + bootloader_size].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(0x80);
+        }
         v
     }
 
@@ -431,7 +425,216 @@ mod tests {
         // bootdata = align(0x1000, 256) = 0x1000; next = 0x1000 + 256 = 0x1100
         let r = next_entry(0x300, 0);
         assert!(r.is_ok(), "next_entry(0x300, 0) = {r:?}");
-        let next = r.unwrap();
-        assert!(next > 0x300, "next {next:#x} must exceed cursor 0x300");
+        assert_eq!(r.unwrap(), 0x1100);
+    }
+
+    // ── compose: full valid image, truncated output, malformed SEC2 ─────────
+
+    /// Build a 256-byte SEC2 descriptor whose Loader places a 512-byte app
+    /// (bootloader 256..512, code 512..768, data 768..1024) inside a 1024-byte
+    /// image, matching `fake_sec2_fixture`.
+    fn fake_sec2_descriptor() -> Vec<u8> {
+        let mut d = vec![0u8; 256];
+        for (offset, value) in [
+            (0usize, 256u32), // descriptor length == len(desc)
+            (84, 256),        // bootloader_size raw (aligned(256, 256) = 256)
+            (96, 512),        // app_start, 256-aligned, >= bootloader_size
+            (100, 512),       // app_size raw (aligned = 512)
+            (108, 0x90),      // app_entry
+            (116, 0),         // code_offset inside the app
+            (120, 256),       // code_size
+            (124, 256),       // data_offset inside the app
+            (128, 256),       // data_size; code_end 256 <= data_offset, data_end 512 <= app_size
+        ] {
+            d[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        d
+    }
+
+    fn fake_sec2_image() -> Vec<u8> {
+        (0..1024u32).map(|w| 0x50u8.wrapping_add(w as u8)).collect()
+    }
+
+    fn fake_sig(id: u32, version: u32) -> Vec<u8> {
+        let mut s = vec![0u8; 192];
+        s[72..76].copy_from_slice(&id.to_le_bytes());
+        s[76..80].copy_from_slice(&1u32.to_le_bytes()); // supports_versioning != 0
+        s[80..84].copy_from_slice(&version.to_le_bytes());
+        s
+    }
+
+    /// One complete, valid GP107 image pair for `compose`: the fecs fixture, a
+    /// gpccs fixture with the same geometry, and the SEC2 client. The buffers
+    /// are leaked so the fixtures are `'static` and copy freely between tests.
+    fn fake_full_fixture() -> (
+        GraphicsFirmware<'static>,
+        GraphicsFirmware<'static>,
+        Sec2Firmware<'static>,
+    ) {
+        let bl: &'static [u8] =
+            std::boxed::Box::leak(fake_bootloader(24, 48, 1024).into_boxed_slice());
+        let ins: &'static [u8] = std::boxed::Box::leak(
+            (0..256u32)
+                .map(|w| 0x11u8.wrapping_mul(w as u8))
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        let dat: &'static [u8] = std::boxed::Box::leak(
+            (0..256u32)
+                .map(|w| 0x22u8.wrapping_mul(w as u8))
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        let s2d: &'static [u8] = std::boxed::Box::leak(fake_sec2_descriptor().into_boxed_slice());
+        let s2i: &'static [u8] = std::boxed::Box::leak(fake_sec2_image().into_boxed_slice());
+        let s2sig: &'static [u8] =
+            std::boxed::Box::leak(fake_sig(FALCON_SEC2, 0).into_boxed_slice());
+        let fecs = GraphicsFirmware {
+            bootloader: bl,
+            instructions: ins,
+            data: dat,
+            signature: std::boxed::Box::leak(fake_sig(FALCON_FECS, 0x1234).into_boxed_slice()),
+        };
+        let gpccs = GraphicsFirmware {
+            bootloader: bl,
+            instructions: ins,
+            data: dat,
+            signature: std::boxed::Box::leak(fake_sig(FALCON_GPCCS, 0x4321).into_boxed_slice()),
+        };
+        let sec2 = Sec2Firmware {
+            descriptor: s2d,
+            image: s2i,
+            signature: s2sig,
+        };
+        (fecs, gpccs, sec2)
+    }
+
+    #[test]
+    fn compose_serializes_a_full_valid_image() {
+        let (fecs, gpccs, sec2) = fake_full_fixture();
+        let mut out = vec![0xa5u8; 0x4_0000];
+        // Geometry, from Placement::calculate over the three clients:
+        // fecs  lsb@0x300 image@0x1000 bootdata@0x1300 -> next 0x1400
+        // gpccs lsb@0x1400 image@0x2000 bootdata@0x2300 -> next 0x2400
+        // sec2  lsb@0x2400 image@0x3000 bootdata@0x3400 -> next 0x3500
+        // region = align(0x3500, WPR_ALIGNMENT) = 0x4_0000
+        let wpr_address = 0x8000_0000u64;
+        assert_eq!(
+            compose(fecs, gpccs, sec2, wpr_address, &mut out),
+            Ok(0x4_0000)
+        );
+        let word = |off: usize| crate::le::get::u32(&out, off).unwrap();
+        // Header table: three entries then the u32::MAX terminator.
+        for (index, (id, lsb)) in [(2u32, 0x300u32), (3, 0x1400), (7, 0x2400)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = index * 24;
+            assert_eq!(word(base), id, "entry {index} falcon id");
+            assert_eq!(word(base + 4), lsb, "entry {index} lsb offset");
+            assert_eq!(word(base + 8), 7, "entry {index} bootstrap owner");
+            // falcon_3a2 is !controller: set for FECS/GPCCS, clear for SEC2.
+            assert_eq!(word(base + 12), u32::from(id != 7), "entry {index} 3a2");
+            assert_eq!(word(base + 20), 1, "entry {index} valid flag");
+        }
+        // populate=true takes the version from a versioning-capable signature.
+        assert_eq!(word(16), 0x1234, "fecs version");
+        assert_eq!(word(24 + 16), 0x4321, "gpccs version");
+        assert_eq!(word(2 * 24 + 16), 0, "sec2 version");
+        assert_eq!(word(3 * 24), u32::MAX, "table terminator");
+        assert_eq!(word(3 * 24 + 4), 0, "nothing after the terminator");
+        // LSB headers carry the placement: image offset at +192, and for a
+        // loader client the aligned bootloader size (256) at +204.
+        assert_eq!(word(0x300 + 192), 0x1000, "fecs lsb image offset");
+        assert_eq!(word(0x300 + 204), 256, "fecs lsb bootloader size");
+        // The three payloads are serialized at their image/code/data offsets.
+        let bl_payload: Vec<u8> = (0..256u32).map(|i| (i as u8).wrapping_add(0x80)).collect();
+        assert_eq!(
+            &out[0x1000..0x1100],
+            &bl_payload[..],
+            "fecs bootloader span"
+        );
+        let ins: Vec<u8> = (0..256u32).map(|w| 0x11u8.wrapping_mul(w as u8)).collect();
+        let dat: Vec<u8> = (0..256u32).map(|w| 0x22u8.wrapping_mul(w as u8)).collect();
+        assert_eq!(&out[0x1100..0x1200], &ins[..], "fecs code at img+256");
+        assert_eq!(&out[0x1200..0x1300], &dat[..], "fecs data at img+512");
+        // SEC2 serializes its whole 1024-byte image at img; its boot
+        // descriptor starts immediately at the reserved 0x3400.
+        let s2i: Vec<u8> = (0..1024u32).map(|w| 0x50u8.wrapping_add(w as u8)).collect();
+        assert_eq!(&out[0x3000..0x3400], &s2i[..], "sec2 image");
+        // Boot descriptors at the reserved 256-byte spans; the zeroed bytes
+        // after the fecs descriptor (compose zero-fills the whole region)
+        // show exactly 84 bytes were written there.
+        // code = wpr_address + image_offset + app_start, data = code + data_offset.
+        assert_eq!(word(0x1300 + 0x20), 0, "fecs dma context");
+        assert_eq!(word(0x1300 + 0x24), 0x8000_1100, "fecs code base low");
+        assert_eq!(word(0x1300 + 0x28), 0, "fecs code base high");
+        assert_eq!(word(0x1300 + 0x30), 256, "fecs code size");
+        assert_eq!(word(0x1300 + 0x40), 0x8000_1200, "fecs data base low");
+        assert_eq!(word(0x1300 + 0x48), 256, "fecs data size");
+        assert_eq!(word(0x1300 + 0x4c), 0, "fecs has no argument block");
+        assert_eq!(
+            &out[0x1300 + 84..0x1300 + 100],
+            &[0u8; 16],
+            "fecs boot tail zero-filled"
+        );
+        // SEC2 carries the ucode DMA context and the DMEM argument offset.
+        assert_eq!(word(0x3400 + 0x20), 6, "sec2 dma context");
+        assert_eq!(word(0x3400 + 0x24), 0x8000_3200, "sec2 code base low");
+        assert_eq!(word(0x3400 + 0x3c), 0x90, "sec2 app entry");
+        assert_eq!(word(0x3400 + 0x40), 0x8000_3300, "sec2 data base low");
+        assert_eq!(word(0x3400 + 0x4c), 1, "sec2 argument present");
+        assert_eq!(word(0x3400 + 0x50), 0x100_0000, "sec2 argument offset");
+        // Everything past the last entry stays in the compose zero-fill.
+        assert_eq!(&out[0x3500..0x3510], &[0u8; 16], "past the last entry");
+        assert!(
+            out[0x3500..].iter().all(|&b| b == 0),
+            "region slack zero-filled"
+        );
+    }
+
+    #[test]
+    fn compose_rejects_truncated_output() {
+        let (fecs, gpccs, sec2) = fake_full_fixture();
+        let mut short = vec![0u8; 0x4_0000 - 1];
+        assert_eq!(
+            compose(fecs, gpccs, sec2, 0x8000_0000, &mut short),
+            Err(Error::Output)
+        );
+    }
+
+    #[test]
+    fn compose_rejects_malformed_sec2() {
+        let (fecs, gpccs, sec2) = fake_full_fixture();
+        // Control: the uncorrupted fixture composes successfully.
+        let mut ok = vec![0u8; 0x4_0000];
+        assert_eq!(
+            compose(fecs, gpccs, sec2, 0x8000_0000, &mut ok),
+            Ok(0x4_0000)
+        );
+        let mut desc = fake_sec2_descriptor();
+        // word(+80) must be zero in a valid SEC2 descriptor.
+        desc[80..84].copy_from_slice(&1u32.to_le_bytes());
+        let bad = Sec2Firmware {
+            descriptor: &desc,
+            image: sec2.image,
+            signature: sec2.signature,
+        };
+        assert_eq!(
+            compose(fecs, gpccs, bad, 0x8000_0000, &mut vec![0u8; 0x4_0000]),
+            Err(Error::Firmware)
+        );
+        // A descriptor whose word(+0) disagrees with its length is malformed too.
+        let mut desc = fake_sec2_descriptor();
+        desc[0..4].copy_from_slice(&252u32.to_le_bytes());
+        let bad = Sec2Firmware {
+            descriptor: &desc,
+            image: sec2.image,
+            signature: sec2.signature,
+        };
+        assert_eq!(
+            compose(fecs, gpccs, bad, 0x8000_0000, &mut vec![0u8; 0x4_0000]),
+            Err(Error::Firmware)
+        );
     }
 }
