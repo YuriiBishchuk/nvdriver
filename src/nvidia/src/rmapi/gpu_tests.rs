@@ -4734,10 +4734,20 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
             if expected != 0 {
                 assert_eq!(request, before, "{name}: a refusal writes nothing");
             } else if ce == CeState::Unknown {
+                // CR 5077774845: check that the fallback names one valid GP107 PCE bit
+                // (nonzero, exactly one bit, inside the three-PCE window 0x07) rather
+                // than pinning a specific LCE-to-PCE mapping.
+                let mask = word(&request, 4);
+                assert_ne!(mask, 0, "{name}: the unknown-state fallback is nonzero");
                 assert_eq!(
-                    word(&request, 4),
-                    1 << lce,
-                    "{name}: the unknown-state fallback names one in-window PCE"
+                    mask.count_ones(),
+                    1,
+                    "{name}: the unknown-state fallback names exactly one PCE"
+                );
+                assert_eq!(
+                    mask & !0x07,
+                    0,
+                    "{name}: the unknown-state fallback stays inside GP107's three-PCE window"
                 );
             }
         }
