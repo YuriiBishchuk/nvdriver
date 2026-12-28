@@ -18326,7 +18326,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if kernel_ce::GP107_FOUR_COPY_LCE_MASK & (1 << lce) == 0 {
                     return status::NOT_SUPPORTED;
                 }
-                put(params, 4, 1u32 << lce);
+                // CR 5077774845: GP107 has three physical copy engines (bits `0..2`, mask `0x07`).
+                // The four-LCE Unknown-state fallback lets logical engines share physical engines
+                // so LCE3 maps back to PCE0 via modulo rather than naming a nonexistent PCE3.
+                put(params, 4, 1u32 << (lce % 3));
                 status::OK
             }
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
