@@ -3856,7 +3856,11 @@ impl GpuFacts {
         }
     }
     fn gp107_copy_report_ready(&self) -> bool {
-        self.display_fuse.is_some() && self.gp107_copy_present() != 0
+        // A `Loaded` mapping is reportable even when it backs zero LCEs (the engine lists then
+        // carry only the non-copy engines), and `Unknown` keeps the documented 0x0f fallback; only
+        // `NotLoaded`/`Invalidated` refuse. Keying on `gp107_copy_present() != 0` instead conflated
+        // an empty `Loaded` mapping with those two refusals (review 6532997137 item 2).
+        self.display_fuse.is_some() && matches!(self.ce, CeState::Loaded(_) | CeState::Unknown)
     }
     /// `_nv030823rm`: architecture, implementation and revision from PMC_BOOT_0.
     pub fn arch(&self) -> [u32; 3] {
@@ -18313,11 +18317,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::NOT_SUPPORTED;
                 }
                 let present = gpu.gp107_copy_present();
-                // A state that backs none of the four engines has nothing to advertise; the
-                // general handler gives the reply that matches `GET_CE_PCE_MASK` for it:
-                // NOT_SUPPORTED before the load, INVALID_STATE after a failed refresh.
+                // A state that backs none of the four engines has nothing to advertise, so it must
+                // refuse the way `GET_CE_PCE_MASK` does: INVALID_STATE after a failed refresh,
+                // NOT_SUPPORTED otherwise. Falling through to `ce_all_caps_loaded` instead let a
+                // valid `Loaded` map that backs zero LCEs (review 6532997137 item 2) borrow the
+                // general Pascal handler's generic GP107 default, which reports 0x05 and names
+                // CE0/CE2 this state does not back.
                 if present == 0 {
-                    return ce_all_caps_loaded(gpu, params);
+                    return match gpu.ce {
+                        CeState::Invalidated => status::INVALID_STATE,
+                        _ => status::NOT_SUPPORTED,
+                    };
                 }
                 let Some(reply) = params.get_mut(..136) else {
                     return status::INVALID_PARAM_STRUCT;
