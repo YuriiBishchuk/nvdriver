@@ -45047,3 +45047,57 @@ fn class_zero_child_under_existing_client_is_not_a_duplicate_client() {
     // The existing client is untouched; it was never the allocation target.
     assert!(node.server.client_exists(client));
 }
+
+/// PICK5 shape end to end: `RM_ALLOC(hRoot=client, hParent=device, hNew=0x5c000019, hClass=0)`
+/// books a placeholder and answers `status::OK` (`0`), neither the `INSERT_DUPLICATE_NAME` (0x19)
+/// of the client path before `be1507ca` nor the `INVALID_OBJECT_PARENT` (0x36) of the resource
+/// path after it, and `RM_FREE` takes the handle back with the client and the device alive.
+#[test]
+fn pick5_null_object_child_alloc_end_to_end() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(61, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let mut request = [0u8; 0x30];
+    request[0..4].copy_from_slice(&client.to_le_bytes()); // hRoot: existing client
+    request[4..8].copy_from_slice(&device.to_le_bytes()); // hObjectParent: device
+    request[8..12].copy_from_slice(&0x5c00_0019u32.to_le_bytes()); // hObjectNew
+                                                                   // hClass stays 0x0 (NV01_NULL_OBJECT)
+    let call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (res, top) = escape_call(&mut node, &call, &request, &mut Vec::new());
+    assert_eq!(res, 0);
+    let allocated = word(&top, 40);
+    assert_eq!(
+        allocated,
+        status::OK.0,
+        "the PICK5 shape must allocate, not answer 0x19 or 0x36"
+    );
+    assert_ne!(allocated, status::INSERT_DUPLICATE_NAME.0);
+    assert_ne!(allocated, status::INVALID_OBJECT_PARENT.0);
+    assert_eq!(word(&top, 8), 0x5c00_0019);
+    assert!(node.server.object(client, 0x5c00_0019).is_some());
+    let mut free = [0u8; 0x10];
+    free[0..4].copy_from_slice(&client.to_le_bytes());
+    free[4..8].copy_from_slice(&device.to_le_bytes());
+    free[8..12].copy_from_slice(&0x5c00_0019u32.to_le_bytes());
+    let free_call = Call {
+        caller: who,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let (res, top) = escape_call(&mut node, &free_call, &free, &mut Vec::new());
+    assert_eq!(
+        (res, word(&top, 12)),
+        (0, 0),
+        "a placeholder frees through the normal object table"
+    );
+    assert!(node.server.client_exists(client));
+    assert!(node.server.object(client, device).is_some());
+}

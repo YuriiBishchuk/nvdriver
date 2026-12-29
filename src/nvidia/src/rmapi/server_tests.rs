@@ -4046,3 +4046,175 @@ fn privileged_status_follows_the_caller_and_the_client_class() {
         );
     }
 }
+
+/// `NV01_NULL_OBJECT` (`class == 0`, `parent != 0`) is a child placeholder of a live client:
+/// it allocates with no construction, stays live in the object table, and frees through it.
+/// Regression for the PICK5 shape, which answered `INSERT_DUPLICATE_NAME` (0x19) on the client
+/// path and `INVALID_OBJECT_PARENT` (0x36) on the resource path.
+#[test]
+fn null_object_child_allocates_as_a_placeholder_and_frees() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x100, 0x80),
+        status::OK
+    );
+    let before = server.resource_count();
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, 0x5c00_0019, 0),
+        status::OK,
+        "a class-0 child of a device is NV01_NULL_OBJECT, not a client create"
+    );
+    assert_eq!(server.resource_count(), before + 1);
+    let object = server
+        .object(root, 0x5c00_0019)
+        .expect("the placeholder must be live");
+    assert_eq!(
+        (object.client, object.handle, object.class),
+        (root, 0x5c00_0019, 0)
+    );
+    assert_eq!(object.parent, 0x100);
+    assert_ne!(
+        object.internal_class, CLIENT_CLASS_ID,
+        "a placeholder must not be taken for a client root"
+    );
+    // The same handle twice is a duplicate name, as for any other resource.
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, 0x5c00_0019, 0),
+        status::INSERT_DUPLICATE_NAME
+    );
+    // `hObjectNew == 0` is answered with a generated handle.
+    let mut request = Alloc {
+        root,
+        parent: 0x100,
+        new: 0,
+        class: 0,
+        flags: 0,
+    };
+    let mut params = std::vec![0u8; resources::parameter_size(0, true).unwrap() as usize];
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, true, &mut params, &mut objects),
+        status::OK
+    );
+    let generated = request.new;
+    assert_ne!(generated, 0);
+    assert!(server.object(root, generated).is_some());
+    let freed = server.free(&CALLER, root, generated, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, false));
+    assert!(server.object(root, generated).is_none());
+    // A freed placeholder handle is assignable again.
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x100, generated, 0),
+        status::OK
+    );
+    assert_eq!(
+        server.free(&CALLER, root, generated, &mut objects).status,
+        status::OK
+    );
+    let freed = server.free(&CALLER, root, 0x5c00_0019, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, false));
+    assert!(server.object(root, 0x5c00_0019).is_none());
+    assert_eq!(server.resource_count(), before);
+    assert_eq!(
+        objects.destroyed,
+        std::vec![generated, generated, 0x5c00_0019],
+        "every placeholder is destroyed exactly once"
+    );
+    // The client and the device it owns are untouched.
+    assert!(server.client_exists(root) && server.object(root, 0x100).is_some());
+}
+
+/// `be1507ca` gates the client path on `parent == 0`; the `NV01_NULL_OBJECT` child branch sits
+/// after it and must not take the zero-parent case away: class 0 with no parent still creates a
+/// client, and one naming an existing client handle is still a duplicate.
+#[test]
+fn class_zero_without_parent_still_creates_a_client() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK,
+        "class 0 naming no parent is NV01_ROOT"
+    );
+    let root = request.new;
+    assert_ne!(root, 0);
+    assert!(server.client_exists(root));
+    assert_eq!((server.client_count(), server.resource_count()), (1, 0));
+    let mut again = Alloc {
+        root,
+        parent: 0,
+        new: root,
+        class: 0,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut again, false, &mut [], &mut objects),
+        status::INSERT_DUPLICATE_NAME
+    );
+}
+
+/// A class-0 child request is never silently booked: an unknown parent, an unknown client, and a
+/// client of another caller are all refused, and nothing is added to the object table.
+#[test]
+fn null_object_child_with_bogus_parent_or_root_is_refused() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x100, 0x80),
+        status::OK
+    );
+    let before = (server.resource_count(), server.client_count());
+    // Parent handle the client does not own.
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x999, 0x5c00_0020, 0),
+        status::OBJECT_NOT_FOUND
+    );
+    // No such client.
+    assert_eq!(
+        child(
+            &mut server,
+            &mut objects,
+            0xdead_beef,
+            0x100,
+            0x5c00_0021,
+            0
+        ),
+        status::INVALID_OBJECT_HANDLE
+    );
+    // A caller that does not own the client.
+    let other = Caller {
+        owner: CALLER.owner + 1,
+        ..CALLER
+    };
+    let mut request = Alloc {
+        root,
+        parent: 0x100,
+        new: 0x5c00_0022,
+        class: 0,
+        flags: 0,
+    };
+    let mut params = std::vec![0u8; resources::parameter_size(0, true).unwrap() as usize];
+    assert_eq!(
+        server.alloc(&other, &mut request, true, &mut params, &mut objects),
+        status::INVALID_CLIENT
+    );
+    assert_eq!((server.resource_count(), server.client_count()), before);
+    for handle in [0x5c00_0020, 0x5c00_0021, 0x5c00_0022] {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+}

@@ -61,6 +61,11 @@ pub const fn is_reserved_internal_client(handle: u32) -> bool {
 }
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
+/// The class id booked for an `NV01_NULL_OBJECT` child placeholder. Deliberately not
+/// [`CLIENT_CLASS_ID`], which the object layer reads as a behavioral sentinel (destroying such
+/// an object purges the client's events and nice entry), and not a class id of any resource
+/// table: no method table resolves it, so a control asked of a placeholder is refused.
+const NULL_OBJECT_INTERNAL_CLASS: u32 = 0;
 /// NVOC `classId(GpuResource)`: an object whose class has it among its ancestors (the cast table) takes
 /// `gpuresShareCallback_IMPL` (gpu_resource.c).
 const GPU_RESOURCE_CLASS_ID: u32 = 0x5d5d9f;
@@ -2416,6 +2421,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let euid = objects.caller_euid();
             return self.alloc_client(caller, request, params, euid);
         }
+        // `NV01_NULL_OBJECT` (`class == 0`, `parent != 0`) is a child placeholder of an
+        // existing client, neither a client create (`INSERT_DUPLICATE_NAME` for the root that
+        // `hRoot` already names) nor an object of the NV01_ROOT parent list
+        // (`INVALID_OBJECT_PARENT` for the device it hangs under). It is booked in the object
+        // table alone; no GPU object is constructed for it.
+        if request.class == 0 && request.parent != 0 {
+            return self.alloc_null_object(caller, request);
+        }
         let Some(descriptor) = resources::lookup(request.class) else {
             return status::INVALID_CLASS;
         };
@@ -2673,6 +2686,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 ),
             );
         }
+        status::OK
+    }
+
+    /// Books an `NV01_NULL_OBJECT` child: a live handle in the client's object table with no
+    /// constructor, no internal children, and no GPU state. Every validation the resource path
+    /// runs before it would call a constructor still applies here (the client exists and belongs
+    /// to the caller, the parent is one of the client's objects, it is not childless, the depth
+    /// limit holds, the handle is usable), so a bogus root or parent is refused rather than
+    /// silently accepted. The handle is freed through the normal object table: `free` destroys
+    /// the record, and the object layer has no entry to tear down.
+    fn alloc_null_object(&mut self, caller: &Caller, request: &mut Alloc) -> NvStatus {
+        let Some(client_slot) = self.client_slot(request.root) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        if !self.slot_owned_by(client_slot, caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(parent) = self.object(request.root, request.parent) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if is_childless_class(parent.class) || !self.parent_depth_ok(request.root, parent.handle) {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        // clientAssignResourceHandle (_nv019503rm), as in `alloc`.
+        let handle = if request.new == 0 {
+            match self.generate_resource_handle(client_slot) {
+                Ok(handle) => handle,
+                Err(status) => return status,
+            }
+        } else {
+            if request.new == request.root
+                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&request.new)
+            {
+                return status::INVALID_OBJECT_HANDLE;
+            }
+            if self.object_exists(request.root, request.new) {
+                return status::INSERT_DUPLICATE_NAME;
+            }
+            request.new
+        };
+        let Some(slot) = self.alloc_resource_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        request.new = handle;
+        self.insert_resource_at(
+            slot,
+            Resource::new(
+                request.root,
+                handle,
+                parent.handle,
+                request.class,
+                NULL_OBJECT_INTERNAL_CLASS,
+                false,
+            ),
+        );
         status::OK
     }
 
