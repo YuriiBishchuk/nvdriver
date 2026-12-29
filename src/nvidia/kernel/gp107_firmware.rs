@@ -2256,7 +2256,23 @@ fn restore_acr_transaction(
     }
 
     let pci = aperture.guard.pci_token();
-    if wpr_bounds(aperture.guard)? != before {
+    let after = wpr_bounds(aperture.guard)?;
+    // Slice 3m diagnostic (read-only): bracket the WPR1 selector pair the
+    // `4c47003f` refusal below is about, so a single boot shows which half
+    // moved. The note value is `address >> 8`, which is lossless here because
+    // `wpr_bounds` only ever returns words masked to `0xffff_ff00` shifted left
+    // by 8, so the low eight bits of an address are always zero. Index 0 is
+    // WPR1 (selectors 2/3), the pair stock gates the signed load on; the last
+    // note is `1` exactly when the `4c47003f` leg below is taken. Emitting
+    // these notes does not alter control flow in any way.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_00c3, (before[0].0 >> 8) as u32);
+        nv_rs_bringup_note(pci, 0x4c47_00c4, (before[0].1 >> 8) as u32);
+        nv_rs_bringup_note(pci, 0x4c47_00c5, (after[0].0 >> 8) as u32);
+        nv_rs_bringup_note(pci, 0x4c47_00c6, (after[0].1 >> 8) as u32);
+        nv_rs_bringup_note(pci, 0x4c47_00c7, u32::from(after != before));
+    }
+    if after != before {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
         return Err(-5);
     }
