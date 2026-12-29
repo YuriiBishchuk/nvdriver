@@ -4618,7 +4618,10 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
 
 /// The four-copy GP107 boards advertise only the logical copy engines their CE state backs:
 /// `class_stage`, `CMD_CE_ALL_CAPS`, `GET_ENGINES` v2 and the legacy `0x20800123` read one mask,
-/// so none of them can name an engine whose `GET_CE_PCE_MASK` answer is a refusal.
+/// so none of them can name an engine the published mapping does not back. `GET_CE_PCE_MASK`
+/// answers from that mapping alone: an `Unknown` state keeps the capture-backed CE0..CE3 window
+/// in the lists but refuses every mask query, because presence was captured and routing was not
+/// (review 6539187690 item 1).
 #[test]
 fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
     use super::channel::NoEngine;
@@ -4699,7 +4702,10 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
             }
         }
 
-        // 2. `GET_CE_PCE_MASK` agrees: an engine the mask lists is one it gives a PCE for.
+        // 2. `GET_CE_PCE_MASK` agrees with the published mapping. Only a `Loaded` state records
+        // LCE-to-PCE routing, so it is the only one that can name a physical engine: `Unknown`
+        // still advertises the capture-backed CE0..CE3 window but fails the mask closed rather
+        // than answering with a routing no capture backs (review 6539187690 item 1).
         for lce in 0..4u32 {
             let mut request = [0u8; 8];
             request[..4].copy_from_slice(&(9 + lce).to_le_bytes());
@@ -4707,12 +4713,9 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
             let code = control(&mut node, CMD_CE_2A02, &mut request, &mut []);
             let backed = match ce {
                 CeState::Loaded(mapping) => mapping.pce_mask_for_lce(lce as usize) != 0,
-                // The four-copy fallback advertises CE0..CE3 while the state is `Unknown`, so
-                // every advertised engine must stay queryable there (CodeRabbit 5077085626).
-                CeState::Unknown => present & (1 << lce) != 0,
                 _ => false,
             };
-            if matches!(ce, CeState::Loaded(_) | CeState::Unknown) {
+            if matches!(ce, CeState::Loaded(_)) {
                 assert_eq!(
                     backed,
                     present & (1 << lce) != 0,
@@ -4732,23 +4735,9 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
             };
             assert_eq!(code, expected, "{name}: GET_CE_PCE_MASK CE{lce}");
             if expected != 0 {
+                // Also pins the removed fallback: an `Unknown` state now refuses every LCE and
+                // leaves the whole 8-byte request, the mask word included, untouched.
                 assert_eq!(request, before, "{name}: a refusal writes nothing");
-            } else if ce == CeState::Unknown {
-                // CR 5077774845: check that the fallback names one valid GP107 PCE bit
-                // (nonzero, exactly one bit, inside the three-PCE window 0x07) rather
-                // than pinning a specific LCE-to-PCE mapping.
-                let mask = word(&request, 4);
-                assert_ne!(mask, 0, "{name}: the unknown-state fallback is nonzero");
-                assert_eq!(
-                    mask.count_ones(),
-                    1,
-                    "{name}: the unknown-state fallback names exactly one PCE"
-                );
-                assert_eq!(
-                    mask & !0x07,
-                    0,
-                    "{name}: the unknown-state fallback stays inside GP107's three-PCE window"
-                );
             }
         }
 
@@ -4806,15 +4795,23 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
         }
 
         // 4. Both `GET_ENGINES` interfaces answer every case on their own. A ready state lists the
-        // backed engines through v2 and the legacy `0x20800123`; a refused state (NotLoaded,
-        // Invalidated, or no display fuse) makes each command return NOT_SUPPORTED independently,
-        // so neither early-returns past the other (CodeRabbit 5076036250).
+        // backed engines through v2 and the legacy `0x20800123`; a refused state answers the way
+        // the sibling CE controls do -- INVALID_STATE for a failed post-switch snapshot,
+        // NOT_SUPPORTED for a state that was never loaded or has no display fuse -- and each
+        // command answers independently, so neither early-returns past the other
+        // (CodeRabbit 5076036250, review 6539187690 item 2).
         let want: std::vec::Vec<u32> = ENGINE_IDS
             .iter()
             .copied()
             .filter(|engine| !(9..=12).contains(engine) || present & (1 << (engine - 9)) != 0)
             .collect();
-        let engine_rc = if ready { 0 } else { status::NOT_SUPPORTED.0 };
+        let engine_rc = if ready {
+            0
+        } else if fuse.is_some() && ce == CeState::Invalidated {
+            status::INVALID_STATE.0
+        } else {
+            status::NOT_SUPPORTED.0
+        };
         let mut v2 = std::vec![0u8; kernel_ce::ENGINES_BYTES];
         assert_eq!(
             control(&mut node, CMD_ENGINES, &mut v2, &mut []),

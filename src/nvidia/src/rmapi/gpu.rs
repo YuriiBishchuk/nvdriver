@@ -3847,7 +3847,9 @@ impl GpuFacts {
     /// KernelCE StateLoad or after a failed refresh, the captured CE0..CE3 window while the
     /// register window is unreadable (the case the board allowlist exists for), and the LCEs a
     /// published mapping actually backs. `class_stage`, `CMD_CE_ALL_CAPS` and `CMD_ENGINES` all
-    /// read this one value, so none of them can advertise an engine `GET_CE_PCE_MASK` refuses.
+    /// read this one value, so none of them can advertise an engine the published mapping does not
+    /// back. `GET_CE_PCE_MASK` answers from that mapping only: it refuses the whole `Unknown`
+    /// window rather than inventing a routing no capture records (review 6539187690 item 1).
     fn gp107_copy_present(&self) -> u32 {
         match self.ce {
             CeState::NotLoaded | CeState::Invalidated => 0,
@@ -18306,31 +18308,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             // An all-unreadable CE window on a four-copy GP107 board keeps the state `Unknown`
-            // (CodeRabbit 5076036258), and `gp107_copy_present` then advertises the captured
-            // CE0..CE3. Falling through to the generic table in `ctrl_ext3` answered
-            // `GET_CE_PCE_MASK` from the GV100 crossbar, whose LCE3 mask `0x102` names a PCE8
-            // that does not exist in GP107's three-PCE window. Keep the queryable set identical
-            // to the advertised one: each of the four fallback engines answers with exactly one
-            // in-window PCE, every other engine stays refused (CodeRabbit 5077085626).
+            // (CodeRabbit 5076036258). The board captures back which logical copy engines are
+            // *present* (CE0..CE3), which is why `gp107_copy_present` still advertises them, but
+            // they record no LCE-to-PCE routing for that state at all, so every mask this arm
+            // could answer would be an invented mapping (review 6539187690 item 1). Fail closed
+            // with `NOT_SUPPORTED` instead: the answer the `Loaded` arm below gives for an LCE no
+            // physical engine backs (gpu.rs:18340-18342), and the answer `CMD_CE_ALL_CAPS` gives
+            // for a non-`Invalidated` state with nothing to advertise (gpu.rs:18357-18361). The
+            // arm still has to exist: without it the query falls through to the generic
+            // `ctrl_ext3` GV100 crossbar table, whose LCE3 mask `0x102` names a PCE8 that does not
+            // exist in GP107's three-PCE window (CodeRabbit 5077085626).
             ctrl_ext3::CMD_CE_2A02
                 if gpu.ce == CeState::Unknown && gpu.swept && gpu.has_gp107_four_copy_engines() =>
             {
                 if params.len() < 8 {
                     return status::INVALID_ARGUMENT;
                 }
-                let eng = get(params, 0);
-                if !(9..29).contains(&eng) {
+                if !(9..29).contains(&get(params, 0)) {
                     return status::INVALID_ARGUMENT;
                 }
-                let lce = eng - 9;
-                if kernel_ce::GP107_FOUR_COPY_LCE_MASK & (1 << lce) == 0 {
-                    return status::NOT_SUPPORTED;
-                }
-                // CR 5077774845: GP107 has three physical copy engines (bits `0..2`, mask `0x07`).
-                // The four-LCE Unknown-state fallback lets logical engines share physical engines
-                // so LCE3 maps back to PCE0 via modulo rather than naming a nonexistent PCE3.
-                put(params, 4, 1u32 << (lce % 3));
-                status::OK
+                status::NOT_SUPPORTED
             }
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
@@ -18963,6 +18960,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let arch = gpu.arch();
                 let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
                 let ready = gpu.gp107_copy_report_ready();
+                // Read with the rest of the facts, before the device-instance check below
+                // borrows `self.gpus` again: a failed post-switch snapshot is an invalid state,
+                // not an unsupported feature (review 6539187690 item 2). A missing display fuse
+                // keeps the unsupported answer, exactly as `CMD_CE_ALL_CAPS` separates the two.
+                let ce_invalidated = gpu.display_fuse.is_some() && gpu.ce == CeState::Invalidated;
                 // The mask is read while the facts borrow is still alive: the device-instance
                 // check below borrows `self.gpus` again.
                 let present = gpu.gp107_copy_present();
@@ -18973,7 +18975,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 if four_copy_engines {
                     if !ready {
-                        return status::NOT_SUPPORTED;
+                        // Review 6539187690 item 2: the refusal ladder of the sibling CE controls
+                        // -- `CMD_CE_2A02` answers `INVALID_STATE` for an `Invalidated` state
+                        // (gpu.rs:18307) and `CMD_CE_ALL_CAPS` answers it when the state backs
+                        // nothing (gpu.rs:18357-18361), while both keep `NOT_SUPPORTED` for a
+                        // state that was simply never loaded.
+                        return if ce_invalidated {
+                            status::INVALID_STATE
+                        } else {
+                            status::NOT_SUPPORTED
+                        };
                     }
                     // CMD_ENGINES (0x20800170) writes the list inline in its v2 block; the legacy
                     // CMD_GPU_0123 (0x20800123) keeps its 16-byte parameter block plus a separate
