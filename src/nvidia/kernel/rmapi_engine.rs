@@ -6535,6 +6535,54 @@ impl LiveEngine {
         true
     }
 
+    /// Replays every distinct root a parent-cleared quarantine is booked on, so a whole-book
+    /// confirmation may retire those detached tables. [`Self::retire_created_pt_links`] can quarantine
+    /// a detach whose invalidation failed without booking a pending-unmap obligation for its root, so
+    /// neither [`Self::flush_other_pending_unmap_roots`] nor
+    /// [`Self::flush_other_pending_pte_restore_roots`] reaches it; a confirmation of some other root
+    /// would otherwise let an `InvalidationScope::All` sweep reclaim a table nobody invalidated, leaving
+    /// the GPU free to walk pages this driver handed back. Returns `false` as soon as one of the
+    /// quarantined roots cannot be confirmed, which keeps the whole-book call from running while any
+    /// still-cached root is outstanding. A quarantine is flushed with the aperture its record states,
+    /// so a root booked as video is invalidated as video even when a colliding host registration was
+    /// recorded first.
+    #[inline(never)]
+    fn flush_other_quarantine_roots(&mut self, flushed: UvmPageDirectoryRoot) -> bool {
+        let flushed = self.tlb_root_stated(flushed);
+        let len = self.unresolved_pt_detaches.len();
+        let mut tried = AutoKernelVec::<UvmPageDirectoryRoot>::new();
+        for index in 0..len {
+            let entry = self.unresolved_pt_detaches.as_slice()[index];
+            // Only a parent-cleared record with a live child is reclaimable by
+            // `retire_confirmed_invalidation_records`, and a root still tracked by an unresolved PD
+            // migration is skipped there as well; flushing either one would add a command for a
+            // table the confirmation cannot retire anyway.
+            if !entry.parent_cleared
+                || entry.child_bytes == 0
+                || self.pdb_has_unresolved_migration(entry.pde3)
+            {
+                continue;
+            }
+            let root = self.tlb_root_stated(UvmPageDirectoryRoot {
+                phys: entry.pde3,
+                vidmem: entry.pde3_vidmem,
+            });
+            if root == flushed
+                || tried.0.as_slice().contains(&root)
+                || self.pending_unmap_root_already_flushed(root)
+            {
+                continue;
+            }
+            if self.flush_tlb_for_root_checked(root).is_err() {
+                return false;
+            }
+            // A failed dedup push must not abort recovery the GPU already confirmed: an
+            // `ALL_VA | ALL_PDB` invalidate is idempotent, so a re-flush is merely redundant.
+            let _ = tried.0.push(root);
+        }
+        true
+    }
+
     /// Whether the sweep in [`Self::flush_other_pending_unmap_roots`] already invalidated exactly
     /// `root`, so a restore booked on it needs no second command. An overflow says the list is
     /// incomplete, and a root that never became a record cannot be shown to have been covered.
@@ -7986,6 +8034,7 @@ impl LiveEngine {
                     && self.flush_tlb_for_root_checked(root).is_ok()
                     && self.flush_other_pending_unmap_roots(root)
                     && self.flush_other_pending_pte_restore_roots(root)
+                    && self.flush_other_quarantine_roots(root)
                 {
                     self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
                     self.release_empty_pte_restore_capacity();
@@ -10685,6 +10734,7 @@ impl LiveEngine {
                     && self.flush_tlb_for_root_checked(pending_root).is_ok()
                     && self.flush_other_pending_unmap_roots(pending_root)
                     && self.flush_other_pending_pte_restore_roots(pending_root)
+                    && self.flush_other_quarantine_roots(pending_root)
                 {
                     self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
                 }
@@ -10856,6 +10906,33 @@ impl LiveEngine {
     /// Maxwell/Pascal and the same obligation everywhere else.
     fn tlb_encodes_aperture(&self) -> bool {
         matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
+    }
+
+    /// `tlb_root` for a caller that holds the root itself (number **and** the aperture its owner
+    /// stated). A number can be registered by two VA spaces with different apertures, and the phys-only
+    /// [`Self::tlb_root`] then answers with whichever registration was recorded first - the wrong walk
+    /// for the other owner. Where the caller states the aperture (the flush path must invalidate the
+    /// aperture the registrant stated), a number that carries any registration is resolved from that
+    /// statement; a number nobody registered keeps the engine-built answer of [`Self::tlb_root`]. Only
+    /// Maxwell/Pascal encode an aperture, so the recording gate keeps Volta/GSP byte-identical.
+    fn tlb_root_stated(&self, stated: UvmPageDirectoryRoot) -> UvmPageDirectoryRoot {
+        let registered = self
+            .external_pd_roots
+            .as_slice()
+            .iter()
+            .map(|entry| entry.root)
+            .chain(
+                self.unresolved_pd_migrations
+                    .as_slice()
+                    .iter()
+                    .flat_map(|entry| [entry.old, entry.new]),
+            )
+            .any(|root| root.phys == stated.phys);
+        if registered {
+            self.tlb_root_recorded(stated.phys, stated.vidmem)
+        } else {
+            self.tlb_root(stated.phys)
+        }
     }
 
     /// `true` when the invalidate for `pdb_phys` must claim the video-memory aperture.
@@ -28237,6 +28314,115 @@ mod tests {
             eng.pending_unmap_invalidation_pdbs.len(),
             2,
             "and it kept both recorded obligations on the books"
+        );
+        eng.clear_and_free();
+    }
+
+    /// A teardown that confirms a whole-book invalidate must not reclaim a page table quarantined on
+    /// a root it never flushed. `retire_created_pt_links` can quarantine a failed detach without booking
+    /// pending debt for its root, so a debt on one root plus an unflushed quarantine on another used to
+    /// let `on_full_invalidation_confirmed` hand the never-invalidated table back to `free_pt_4k` while
+    /// the GPU still cached the walk. The stop now replays every parent-cleared quarantine root and
+    /// refuses the whole-book retirement until each of them is confirmed.
+    #[test]
+    fn quiesced_teardown_does_not_reclaim_an_unflushed_quarantine_root() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let r1 = eng.ensure_rm_default_pdb().expect("default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(r1, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (slot, pte) = eng.walk_v2_pte4k_with_slot_checked(r1, va).unwrap().unwrap();
+        // Pending debt the teardown is allowed to retire lives on R1; R2 is only a quarantine with no
+        // pending-unmap record at all - exactly what a failed `retire_created_pt_links` leaves behind.
+        let r2 = 0xf2f0_0000;
+        eng.record_pending_unmap_invalidation_root(video_root(r1));
+        eng.unresolved_pt_detaches
+            .push(UnresolvedPtDetach {
+                pde3: r2,
+                pde3_vidmem: true,
+                pde3_index: 0,
+                child_generation: eng.pt_allocation_generation(pte, 0x1000),
+                parent_entry_phys: slot,
+                child_phys: pte,
+                child_bytes: 0x1000,
+                parent_cleared: true,
+                detach_started: true,
+                owns_child_alloc: true,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .expect("quarantine fits");
+        // Let the selected R1 flush succeed and fail the very next invalidate (the R2 replay), so a
+        // whole-book confirmation would be reaching an unflushed root.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.invalidate_for_quiesced_teardown(video_root(r1)),
+            "the stop still reports it handled the roots it could reach"
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == r2 && e.child_bytes == 0x1000),
+            "R2 stays quarantined until its own flush succeeds"
+        );
+        assert!(
+            !eng.free_pt_4k.as_slice().contains(&pte),
+            "and the never-invalidated table is not handed back to the allocator"
+        );
+        eng.clear_and_free();
+    }
+
+    /// Two VA spaces can register the same directory number with different apertures. The phys-only
+    /// `tlb_root` then answers with whichever registration was recorded first, so a root its owner stated
+    /// as video would flush as the other owner's host walk. Where the caller holds the root itself,
+    /// `tlb_root_stated` must resolve from that statement instead of the first match.
+    #[test]
+    fn tlb_root_stated_resolves_the_registrants_aperture() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let shared = 0xf3f0_0000;
+        // Register the host aperture of the number first, so a first-`phys` lookup reports host.
+        assert!(eng.external_pd_roots.reserve_one(), "room for two registrations");
+        assert!(eng.external_pd_roots.reserve_one(), "room for the second");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 1, root: system_root(shared), abandoned: false })
+            .expect("host registration");
+        eng.external_pd_roots
+            .push(ExternalPdRoot { va_space: 2, root: video_root(shared), abandoned: false })
+            .expect("video registration");
+        assert!(
+            !eng.tlb_root(shared).vidmem,
+            "fixture: the phys-only lookup is decided by whichever registration came first"
+        );
+        assert!(
+            eng.tlb_root_stated(video_root(shared)).vidmem,
+            "a caller that states video must resolve to the video walk"
+        );
+        assert!(
+            !eng.tlb_root_stated(system_root(shared)).vidmem,
+            "and a caller that states host resolves to the host walk, same number"
         );
         eng.clear_and_free();
     }
