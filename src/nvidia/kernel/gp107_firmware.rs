@@ -2211,6 +2211,19 @@ fn start_acr_transaction(
     Ok(())
 }
 
+/// Whether the post-ACR WPR pair proves the transaction unwound. WPR1 (index 0,
+/// the pair the signed load gates on) must read back not-set: a window whose
+/// high bound sits below its low bound, or whose bounds are both zero, is
+/// disabled, which is what an unloaded ACR leaves behind. WPR2 (index 1) must
+/// still equal its pre-transaction value. An unequal `after != before` alone no
+/// longer decides: WPR1 legitimately moves from its pre-ACR bounds to the
+/// disabled pair, and only a WPR1 that stays set or a WPR2 that moved is a
+/// restore failure.
+fn wpr_restored(before: [(u64, u64); 2], after: [(u64, u64); 2]) -> bool {
+    let wpr_set = |(lo, hi): (u64, u64)| hi >= lo && (hi != 0 || lo != 0);
+    !wpr_set(after[0]) && after[1] == before[1]
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn restore_acr_transaction(
@@ -2273,6 +2286,12 @@ fn restore_acr_transaction(
         nv_rs_bringup_note(pci, 0x4c47_00c7, u32::from(after != before));
     }
     if after != before {
+        // `4c4700cc` distinguishes the legitimate move (WPR1 torn down, WPR2
+        // intact, predicate passes) from the untouched case: without it a boot
+        // cannot tell the two `4c4700c7 == 1` outcomes apart.
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00cc, 1) };
+    }
+    if !wpr_restored(before, after) {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
         return Err(-5);
     }
@@ -2284,4 +2303,27 @@ fn restore_acr_transaction(
         unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wpr_restored;
+
+    /// The PICK5-boot shapes: WPR1 `lo` is the lower bound, `hi` the upper one,
+    /// so the disabled window the ACR unload leaves behind reads back with its
+    /// high bound below the low one (`hi < lo`).
+    #[test]
+    fn wpr_restore_predicate_follows_setness_not_movedness() {
+        let before = [(0x1_ffff_e000_00, 0), (0x1_ffff_e000_00, 0)];
+        // WPR1 reads back not-set and WPR2 is unchanged: restore OK even though
+        // `after != before` (the pre-ACR WPR1 pair moved out of the way).
+        let after = [(0x00_ff_fe00_00, 0), (0x1_ffff_e000_00, 0)];
+        assert!(wpr_restored(before, after), "not-set WPR1 must pass");
+        // WPR1 still set (hi >= lo, not the all-zero pair): restore failed.
+        let after = [(0x1_ffff_e000_00, 0x1_ffff_e000_00), (0x1_ffff_e000_00, 0)];
+        assert!(!wpr_restored(before, after), "set WPR1 must fail");
+        // WPR1 not-set but WPR2 moved: restore failed.
+        let after = [(0x00_ff_fe00_00, 0), (0x00_ff_fe00_00, 0)];
+        assert!(!wpr_restored(before, after), "moved WPR2 must fail");
+    }
 }
