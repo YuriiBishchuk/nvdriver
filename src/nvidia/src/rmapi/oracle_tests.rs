@@ -131,7 +131,9 @@ fn check_dispatcher(fields: &[&str], line: &str) {
     };
     let (returned, rewritten, called) = (number(fields[6]), number(fields[7]), fields[8]);
     let first = called.split(',').next().unwrap();
-    match escape::route(command, size, control_node, class) {
+    // The dispatcher table packs class only; every recorded block leaves
+    // `hObjectParent` zero, so the parent the route now asks for is 0.
+    match escape::route(command, size, control_node, class, 0) {
         Route::Fail(status) => {
             assert_eq!(status.0, returned, "{line}");
             assert_eq!(called, "-", "{line}");
@@ -253,7 +255,17 @@ fn original_escape_path_record() {
                 } else {
                     0
                 };
-                let route = escape::route(command, request.len(), control_node, class);
+                let route = escape::route(
+                    command,
+                    request.len(),
+                    control_node,
+                    class,
+                    if command == escape::RM_ALLOC && request.len() >= 8 {
+                        word(&request, 4)
+                    } else {
+                        0
+                    },
+                );
                 let dispatcher_status = match route {
                     Route::Fail(status) => status.0,
                     Route::Accept { .. } => 0,

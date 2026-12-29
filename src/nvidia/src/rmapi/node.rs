@@ -1129,8 +1129,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// table (615.71.09: `0xa06c` 28 vs 20 bytes, `0x503b` 88 vs 72).
     pub fn prepare_alloc_stateless(control_node: bool, top: &[u8]) -> (u64, usize) {
         let class = if top.len() >= 16 { word(top, 12) } else { 0 };
+        let parent = if top.len() >= 8 { word(top, 4) } else { 0 };
         let Route::Accept { class, .. } =
-            escape::route(escape::RM_ALLOC, top.len(), control_node, class)
+            escape::route(escape::RM_ALLOC, top.len(), control_node, class, parent)
         else {
             return (0, 0);
         };
@@ -1201,7 +1202,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0
         };
-        let Route::Accept { class, .. } = escape::route(escape, top.len(), control_node, class)
+        let parent = if escape == escape::RM_ALLOC && top.len() >= 8 {
+            word(top, 4)
+        } else {
+            0
+        };
+        let Route::Accept { class, .. } =
+            escape::route(escape, top.len(), control_node, class, parent)
         else {
             return none;
         };
@@ -5313,7 +5320,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0
         };
-        let class = match escape::route(escape, top.len(), control_node, class) {
+        // Only a request that names no parent allocates a client: class 0 is
+        // NV01_NULL_OBJECT for a child, and its raw class must reach the server.
+        let parent = if escape == escape::RM_ALLOC && top.len() >= 8 {
+            word(top, 4)
+        } else {
+            0
+        };
+        let class = match escape::route(escape, top.len(), control_node, class, parent) {
             // rm_ioctl's non-zero result becomes -EINVAL; the block is untouched.
             Route::Fail(_) => return EINVAL,
             Route::Accept { class, .. } => class,

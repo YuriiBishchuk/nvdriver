@@ -2410,7 +2410,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
         }
-        if escape::is_client_class(request.class) {
+        // A non-zero parent marks a child allocation (NV01_NULL_OBJECT shares
+        // class 0 with NV01_ROOT); `alloc_client` itself refuses `parent != 0`.
+        if escape::is_client_class(request.class) && request.parent == 0 {
             let euid = objects.caller_euid();
             return self.alloc_client(caller, request, params, euid);
         }

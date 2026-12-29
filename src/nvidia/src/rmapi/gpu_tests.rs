@@ -1615,24 +1615,25 @@ fn original_gpu_object_record() {
                     number(fields[4]) as usize,
                 );
                 let returned = number(fields[6]) as u32;
-                let result = match escape::route(escape::REGISTER_FD, size, fields[1] == "ctl", 0) {
-                    Route::Fail(status) => status,
-                    Route::Accept { target, .. } => {
-                        assert_eq!(target, Target::RegisterFd);
-                        // Descriptors 10..12 are the control files 0..2; 20..22 are device
-                        // files and anything else is no file of the driver.
-                        let named = (10..13).contains(&descriptor).then(|| descriptor - 10);
-                        let result = register_fd(
-                            &roles[file],
-                            named.map(|index| &roles[index]),
-                            named == Some(file),
-                        );
-                        if result == status::OK {
-                            roles[file].registered = true;
+                let result =
+                    match escape::route(escape::REGISTER_FD, size, fields[1] == "ctl", 0, 0) {
+                        Route::Fail(status) => status,
+                        Route::Accept { target, .. } => {
+                            assert_eq!(target, Target::RegisterFd);
+                            // Descriptors 10..12 are the control files 0..2; 20..22 are device
+                            // files and anything else is no file of the driver.
+                            let named = (10..13).contains(&descriptor).then(|| descriptor - 10);
+                            let result = register_fd(
+                                &roles[file],
+                                named.map(|index| &roles[index]),
+                                named == Some(file),
+                            );
+                            if result == status::OK {
+                                roles[file].registered = true;
+                            }
+                            result
                         }
-                        result
-                    }
-                };
+                    };
                 assert_eq!(result.0, returned, "{context}");
                 registers += 1;
             }
@@ -45010,4 +45011,39 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     }
     let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
+}
+
+/// PICK5 14.802927: `RM_ALLOC(hRoot=client, hParent=device, hNew=0x5c000019,
+/// hClass=0)` is an NV01_NULL_OBJECT child allocation, not a second root
+/// client naming `hRoot`. `is_client_class(0)` alone routed it into
+/// `alloc_client`, where the existing client answered INSERT_DUPLICATE_NAME
+/// (0x19). The client must stay alive and the request must leave the client
+/// path.
+#[test]
+fn class_zero_child_under_existing_client_is_not_a_duplicate_client() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(60, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let mut request = [0u8; 0x30];
+    request[0..4].copy_from_slice(&client.to_le_bytes()); // hRoot: existing client
+    request[4..8].copy_from_slice(&device.to_le_bytes()); // hObjectParent: device
+    request[8..12].copy_from_slice(&0x5c00_0019u32.to_le_bytes()); // hObjectNew
+                                                                   // hClass stays 0x0 (NV01_NULL_OBJECT)
+    let call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (_res, top) = escape_call(&mut node, &call, &request, &mut Vec::new());
+    assert_ne!(
+        word(&top, 40),
+        status::INSERT_DUPLICATE_NAME.0,
+        "a class-0 alloc with a parent must not be judged a client create"
+    );
+    // The existing client is untouched; it was never the allocation target.
+    assert!(node.server.client_exists(client));
 }

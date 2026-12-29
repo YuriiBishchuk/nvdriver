@@ -3690,7 +3690,12 @@ pub(crate) fn pre(
 /// it looks at them.
 fn native_accepts(escape: u32, size: usize, control_node: bool) -> bool {
     use nv_rs_core::rmapi::escape::{route, Route};
-    matches!(route(escape, size, control_node, 0), Route::Accept { .. })
+    // The probe carries no block: class 0 with no parent matches the historical
+    // shape, where only NV01_ROOT on the control node was rewritten to 0x41.
+    matches!(
+        route(escape, size, control_node, 0, 0),
+        Route::Accept { .. }
+    )
 }
 
 /// [`pre`] for an ioctl of the file `file_owner` (the issuing fd, which may be registered to `owner`'s control

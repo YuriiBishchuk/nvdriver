@@ -206,9 +206,11 @@ const fn alloc_any_node(class: u32) -> bool {
     matches!(class, 5 | 0x78 | 0x79 | 0x7e)
 }
 
-/// `class` is the `hClass` field of the request (offset 0xc); it only matters for
-/// `NV_ESC_RM_ALLOC`.
-pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route {
+/// `class` is the `hClass` field of the request (offset 0xc), `parent` its
+/// `hObjectParent` (offset 4); both only matter for `NV_ESC_RM_ALLOC`. Class 0 is
+/// `NV01_ROOT` and `NV01_NULL_OBJECT` at once, so the client rewrite needs the
+/// parent: only a request that names no parent allocates a client.
+pub fn route(escape: u32, size: usize, control_node: bool, class: u32, parent: u32) -> Route {
     if escape == RM_ALLOC {
         if size != 0x20 && size != 0x30 {
             return Route::Fail(status::INVALID_ARGUMENT);
@@ -218,7 +220,7 @@ pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route 
         } else {
             ALLOC_THUNK_NVOS21
         });
-        if is_client_class(class) {
+        if is_client_class(class) && parent == 0 {
             return if control_node {
                 Route::Accept {
                     target,
@@ -258,41 +260,41 @@ mod tests {
     #[test]
     fn workload_escapes() {
         assert_eq!(
-            route(RM_ALLOC, 0x30, true, 0),
+            route(RM_ALLOC, 0x30, true, 0, 0),
             Route::Accept {
                 target: Target::Thunk(646),
                 class: 0x41
             }
         );
         assert_eq!(
-            route(RM_ALLOC, 0x30, false, 0x79),
+            route(RM_ALLOC, 0x30, false, 0x79, 0),
             Route::Accept {
                 target: Target::Thunk(646),
                 class: 0x79
             }
         );
         assert_eq!(
-            route(RM_ALLOC, 0x30, false, 0x80),
+            route(RM_ALLOC, 0x30, false, 0x80, 0),
             Route::Fail(status::INVALID_ARGUMENT)
         );
         assert_eq!(
-            route(RM_ALLOC, 0x28, true, 0),
+            route(RM_ALLOC, 0x28, true, 0, 0),
             Route::Fail(status::INVALID_ARGUMENT)
         );
         assert_eq!(
-            route(RM_FREE, 0x10, false, 0),
+            route(RM_FREE, 0x10, false, 0, 0),
             Route::Fail(status::INVALID_ARGUMENT)
         );
         assert_eq!(
-            route(RM_ALLOC_MEMORY, 0x38, true, 0),
+            route(RM_ALLOC_MEMORY, 0x38, true, 0, 0),
             Route::Fail(status::INVALID_ARGUMENT)
         );
         assert_eq!(
-            route(0x2c, 0x20, true, 0),
+            route(0x2c, 0x20, true, 0, 0),
             Route::Fail(status::UNKNOWN_ESCAPE)
         );
         assert!(matches!(
-            route(REGISTER_FD, 4, false, 0),
+            route(REGISTER_FD, 4, false, 0, 0),
             Route::Accept {
                 target: Target::RegisterFd,
                 ..
@@ -315,7 +317,7 @@ mod tests {
         for esc in [0x56u32, 0x5c, 0x5d, 0xdb] {
             for control in [false, true] {
                 assert_eq!(
-                    route(esc, 0x20, control, 0),
+                    route(esc, 0x20, control, 0, 0),
                     Route::Fail(status::UNKNOWN_ESCAPE),
                     "escape {esc:#x} (control={control}) must match stock _nv000800rm"
                 );
@@ -367,7 +369,7 @@ mod tests {
             let Some(k) = kernel_op(op) else { continue };
             assert!(
                 matches!(
-                    route(k.escape, k.size, !k.device_node, 0),
+                    route(k.escape, k.size, !k.device_node, 0, 0),
                     Route::Accept { .. }
                 ),
                 "op {op:#x} escape {:#x} len {:#x}",
@@ -379,5 +381,27 @@ mod tests {
                 "op {op:#x} has no status field"
             );
         }
+    }
+
+    #[test]
+    fn class_zero_child_is_not_rewritten_to_client_root() {
+        // The PICK5 shape: NV01_NULL_OBJECT (class 0) under a real parent is a
+        // child allocation; rewriting it to NV01_ROOT_CLIENT misroutes it into
+        // the client path, where the owning hRoot reads back as a duplicate.
+        assert_eq!(
+            route(RM_ALLOC, 0x30, true, 0x0, 0x5c00_0017),
+            Route::Accept {
+                target: Target::Thunk(ALLOC_THUNK_NVOS64),
+                class: 0x0
+            }
+        );
+        // A class-0 request that names no parent is NV01_ROOT: still a client.
+        assert_eq!(
+            route(RM_ALLOC, 0x30, true, 0x0, 0x0),
+            Route::Accept {
+                target: Target::Thunk(ALLOC_THUNK_NVOS64),
+                class: ROOT_CLIENT_CLASS
+            }
+        );
     }
 }
