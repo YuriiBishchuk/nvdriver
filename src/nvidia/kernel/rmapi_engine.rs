@@ -6548,7 +6548,7 @@ impl LiveEngine {
     /// recorded first.
     #[inline(never)]
     fn flush_other_quarantine_roots(&mut self, flushed: UvmPageDirectoryRoot) -> bool {
-        let flushed = self.tlb_root_stated(flushed);
+        let flushed = self.tlb_root_recorded(flushed.phys, flushed.vidmem);
         let len = self.unresolved_pt_detaches.len();
         let mut tried = AutoKernelVec::<UvmPageDirectoryRoot>::new();
         for index in 0..len {
@@ -6563,10 +6563,7 @@ impl LiveEngine {
             {
                 continue;
             }
-            let root = self.tlb_root_stated(UvmPageDirectoryRoot {
-                phys: entry.pde3,
-                vidmem: entry.pde3_vidmem,
-            });
+            let root = self.detach_retry_roots(&entry);
             if root == flushed
                 || tried.0.as_slice().contains(&root)
                 || self.pending_unmap_root_already_flushed(root)
@@ -28382,6 +28379,24 @@ mod tests {
         assert!(
             !eng.free_pt_4k.as_slice().contains(&pte),
             "and the never-invalidated table is not handed back to the allocator"
+        );
+        // The replay must claim the aperture the record states. `INVALIDATE_PDB` carries the root
+        // number in the upper bits and the aperture in bit 1 (`pdb_is_sysmem`), so a command naming
+        // `r2` reads `0xf2f000` for video and `0xf2f002` for host. Resolving a quarantine through a
+        // registration lookup instead of through the record yields the second one once the
+        // registration is gone, invalidating a walk nobody ever quarantined.
+        let numbered = (r2 >> 12) as u32;
+        let replayed = mock.with(|m| {
+            m.tlb_commands
+                .iter()
+                .filter(|command| command.0 >> 4 == numbered)
+                .map(|command| command.0)
+                .collect::<Vec<u32>>()
+        });
+        assert_eq!(
+            replayed.as_slice(),
+            &[numbered << 4],
+            "the quarantine replay programs the recorded video aperture, not an inferred host one"
         );
         eng.clear_and_free();
     }
