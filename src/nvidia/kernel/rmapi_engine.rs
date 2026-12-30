@@ -6554,13 +6554,13 @@ impl LiveEngine {
         for index in 0..len {
             let entry = self.unresolved_pt_detaches.as_slice()[index];
             // Only a parent-cleared record with a live child is reclaimable by
-            // `retire_confirmed_invalidation_records`, and a root still tracked by an unresolved PD
-            // migration is skipped there as well; flushing either one would add a command for a
-            // table the confirmation cannot retire anyway.
-            if !entry.parent_cleared
-                || entry.child_bytes == 0
-                || self.pdb_has_unresolved_migration(entry.pde3)
-            {
+            // `retire_confirmed_invalidation_records`, so flushing any other one would add a
+            // command for a table the confirmation cannot retire. A root still tracked by an
+            // unresolved PD migration is skipped by that reclaim only while the migration is
+            // present, but the `Quiesced { dest_restored: true }` sweep drops every migration
+            // before its reclaim loop runs, so skipping such a quarantine here would leave it
+            // reclaimed without any invalidation of its own root.
+            if !entry.parent_cleared || entry.child_bytes == 0 {
                 continue;
             }
             let root = self.detach_retry_roots(&entry);
@@ -28401,6 +28401,96 @@ mod tests {
         eng.clear_and_free();
     }
 
+    /// A whole-book `Quiesced { dest_restored: true }` sweep drops every unresolved PD
+    /// migration before its reclaim loop runs, so a quarantine that
+    /// `flush_other_quarantine_roots` skipped on the strength of an unresolved migration gets
+    /// reclaimed there with no invalidation of its own root ever having been programmed. The
+    /// replay of that quarantine is what keeps the GPU from walking a table this driver handed
+    /// back, so the migration gate must not stand in the way of flushing it.
+    #[test]
+    fn quiesced_teardown_flushes_a_quarantine_tracked_by_an_unresolved_migration() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        let r1 = eng.ensure_rm_default_pdb().expect("default root");
+        let va = 0x1_0000_0000;
+        assert_eq!(eng.map_vram_in_pdb(r1, va, 0x40_0000, 0x1000, 0), status::OK);
+        let (slot, pte) = eng.walk_v2_pte4k_with_slot_checked(r1, va).unwrap().unwrap();
+        // A second number, distinct from the default, that the migration below tracks as
+        // `new`. Nothing maps through it here; only the quarantine record refers to it.
+        let r2 = 0xf2f0_0000;
+        // A parent-cleared quarantine with a live child that the stop will replay on R2.
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.unresolved_pt_detaches
+            .push(UnresolvedPtDetach {
+                pde3: r2,
+                pde3_vidmem: true,
+                pde3_index: 0,
+                child_generation: eng.pt_allocation_generation(pte, 0x1000),
+                parent_entry_phys: slot,
+                child_phys: pte,
+                child_bytes: 0x1000,
+                parent_cleared: true,
+                detach_started: true,
+                owns_child_alloc: true,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .expect("quarantine fits");
+        // A PD migration whose `new` names the same root: pre-fix,
+        // `flush_other_quarantine_roots` skips the quarantine on the strength of
+        // `pdb_has_unresolved_migration(r2)`, the sweep then drops the migration, and the
+        // reclaim retires the never-invalidated R2 table.
+        assert!(eng.unresolved_pd_migrations.reserve_one());
+        eng.record_unresolved_pd_migration(UnresolvedPdMigration {
+            va_space: 1,
+            old: video_root(r1),
+            new: video_root(r2),
+            copy_pde3_src: None,
+            recovery_pde3: r1,
+            restore_new_pde3: None,
+            abandoned: false,
+        });
+        // Let the R1 flush this stop picked succeed and fail the very next one (the R2 replay),
+        // so a whole-book confirmation would be reaching an unflushed root.
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            m.tlb_commands.clear();
+        });
+        assert!(
+            eng.invalidate_for_quiesced_teardown(video_root(r1)),
+            "the stop still reports it handled the roots it could reach"
+        );
+        assert!(
+            eng.unresolved_pd_migrations
+                .as_slice()
+                .iter()
+                .any(|m| m.old == video_root(r1) && m.new == video_root(r2)),
+            "the migration stays unresolved once its quarantine replay failed"
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == r2 && e.child_bytes == 0x1000),
+            "R2 stays quarantined until its own flush succeeds"
+        );
+        assert!(
+            !eng.free_pt_4k.as_slice().contains(&pte),
+            "and the never-invalidated table is not handed back to the allocator"
+        );
+        eng.clear_and_free();
+    }
+
     /// Two VA spaces can register the same directory number with different apertures. The phys-only
     /// `tlb_root` then answers with whichever registration was recorded first, so a root its owner stated
     /// as video would flush as the other owner's host walk. Where the caller holds the root itself,
@@ -30860,7 +30950,10 @@ mod tests {
             let retired = failed_flushes == 1;
             assert_eq!(eng.deactivate(), retired);
 
-            assert_eq!(mock.with(|m| m.tlb_commands.len()), if retired { 2 } else { 3 });
+            // The stop now replays the copy-source quarantine as well, so the
+            // retired path (main-fail + main-success + quarantine-success) issues
+            // the same three commands as the not-retired path (three main-fails).
+            assert_eq!(mock.with(|m| m.tlb_commands.len()), 3);
             assert_eq!(eng.unresolved_pd_migrations.is_empty(), retired);
             assert_eq!(eng.unresolved_pt_detaches.is_empty(), retired);
             assert_eq!(eng.pt_quiescence_unconfirmed(), !retired);
