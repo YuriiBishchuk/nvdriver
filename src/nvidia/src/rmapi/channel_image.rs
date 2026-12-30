@@ -261,12 +261,13 @@ pub fn ramfc_words(
 /// GP107 client RAMFC: Pascal CONFIG with no VEID word and no method buffer. The words
 /// come from `fifo::ramfc_words`, so validation and every shared word match the Pascal
 /// path; only the slots GP107 omits or adds are written here. GP107 has no method buffer,
-/// so a caller that passes one is refused rather than having it silently dropped.
+/// so a caller that passes one is refused rather than having it silently dropped. The same
+/// holds for a nonzero VEID: GP107 has no VEID word, so it is refused rather than dropped.
 pub(crate) fn gp107_ramfc(
     parameters: RamfcParameters,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
-    if parameters.method_buffer.is_some() {
+    if parameters.method_buffer.is_some() || parameters.veid != 0 {
         return status::INVALID_ARGUMENT;
     }
     let Ok(words) = fifo::ramfc_words(parameters) else {

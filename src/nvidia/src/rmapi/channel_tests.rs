@@ -6766,6 +6766,7 @@ fn gp107_ramfc_refuses_what_the_pascal_path_refuses() {
             default_device: 32,
             ..valid
         },
+        RamfcParameters { veid: 1, ..valid },
         RamfcParameters { veid: 64, ..valid },
         RamfcParameters {
             method_buffer: Some(0x2_0050_0000),
