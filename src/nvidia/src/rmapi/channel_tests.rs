@@ -6737,6 +6737,45 @@ fn gp107_client_ramfc_matches_nvidia() {
 }
 
 #[test]
+fn gp107_ramfc_refuses_what_the_pascal_path_refuses() {
+    let valid = RamfcParameters {
+        gpfifo_va: 0x2_0040_3000,
+        gpfifo_entries: 0x400,
+        channel_id: 0x2f,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: None,
+        method_buffer: None,
+    };
+    assert_eq!(image::gp107_ramfc(valid, &mut |_| status::OK), status::OK);
+    for parameters in [
+        RamfcParameters {
+            gpfifo_entries: 3,
+            ..valid
+        },
+        RamfcParameters {
+            channel_id: 4096,
+            ..valid
+        },
+        RamfcParameters {
+            default_device: 32,
+            ..valid
+        },
+        RamfcParameters { veid: 64, ..valid },
+    ] {
+        assert_eq!(
+            image::gp107_ramfc(parameters, &mut |_| unreachable!()),
+            status::INVALID_ARGUMENT
+        );
+    }
+}
+
+#[test]
 fn maxwell_group_refuses_the_thirty_third_channel_before_touching_the_engine() {
     let gm107 = GpuFacts::new(0x1170_00a2, 0x13bd_10de, 0x0000_10de, 0xa2);
     group_refuses_one_channel_more_than(32, gm107, channel::CLASS_CHANNEL_MAXWELL);

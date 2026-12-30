@@ -258,39 +258,27 @@ pub fn ramfc_words(
     emit_ramfc_words(|offset| get(memory, offset), parameters, sink)
 }
 
-/// GP107 client RAMFC stores captured from NVIDIA's _nv028300rm: Pascal CONFIG, no
-/// VEID word and no method buffer. Kept separate from the generic `ramfc_words` so the
-/// GP107 layout stays a single invariant.
+/// GP107 client RAMFC: Pascal CONFIG with no VEID word and no method buffer. The words
+/// come from `fifo::ramfc_words`, so validation and every shared word match the Pascal
+/// path; only the slots GP107 omits or adds are written here.
 pub(crate) fn gp107_ramfc(
     parameters: RamfcParameters,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
-    if parameters.gpfifo_va >> 40 != 0
-        || parameters.gpfifo_va & 7 != 0
-        || !parameters.gpfifo_entries.is_power_of_two()
-        || parameters.channel_id >= 4096
-        || parameters.default_device >= 32
-    {
+    let Ok(words) = fifo::ramfc_words(parameters) else {
         return status::INVALID_ARGUMENT;
-    }
-    let [base_lo, base_hi] =
-        fifo::gpfifo_base_words(parameters.gpfifo_va, parameters.gpfifo_entries);
-    let device_mask = if parameters.device_mask == 0 {
-        1u32 << parameters.default_device
-    } else {
-        parameters.device_mask
     };
     sink(Op::Write(&[
-        (0x48, base_lo),
-        (0x4c, base_hi),
-        (0x10, 0x0000_face),
-        (0x84, 0x2040_0000),
-        (0x94, 0x3000_0000 | (device_mask & 0xfff)),
-        (0x30, fifo::acquire_word(parameters)),
-        (0xf8, 0x1000_3080),
-        (0xe8, u32::from(parameters.channel_id)),
-        (0xe4, if parameters.privileged { 0x20 } else { 0 }),
-        (0xf4, if parameters.flag_3f9 { 0x100 } else { 0 }),
+        (0x48, words.gp_base),
+        (0x4c, words.gp_base_hi),
+        (0x10, words.signature),
+        (0x84, words.pb_header),
+        (0x94, words.subdevice),
+        (0x30, words.acquire),
+        (0xf8, words.timeslice),
+        (0xe8, words.channel_id),
+        (0xe4, words.hce_ctrl),
+        (0xf4, words.config_init),
         (0x9c, 0x100),
     ]))
 }
