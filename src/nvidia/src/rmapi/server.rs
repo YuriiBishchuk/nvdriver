@@ -179,6 +179,12 @@ pub trait Objects {
         scope: &Scope,
     ) -> NvStatus;
     fn destruct(&mut self, object: &ObjectRef);
+    /// A class-0 `NV01_NULL_OBJECT` child was booked in the object table under
+    /// `child.parent`. When that parent is a channel, the child must still be resolvable by
+    /// `NV906F_CTRL_GET_CLASS_ENGINEID` (the control CUDA issues against the channel naming
+    /// this handle), so register it in the channel table. Best-effort: a non-channel parent
+    /// leaves it a plain null object, which is still a valid allocation.
+    fn note_null_child(&mut self, _child: &ObjectRef) {}
     fn control(
         &mut self,
         caller: &Caller,
@@ -2427,7 +2433,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // (`INVALID_OBJECT_PARENT` for the device it hangs under). It is booked in the object
         // table alone; no GPU object is constructed for it.
         if request.class == 0 && request.parent != 0 {
-            return self.alloc_null_object(caller, request);
+            return self.alloc_null_object(caller, request, objects);
         }
         let Some(descriptor) = resources::lookup(request.class) else {
             return status::INVALID_CLASS;
@@ -2696,7 +2702,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// limit holds, the handle is usable), so a bogus root or parent is refused rather than
     /// silently accepted. The handle is freed through the normal object table: `free` destroys
     /// the record, and the object layer has no entry to tear down.
-    fn alloc_null_object(&mut self, caller: &Caller, request: &mut Alloc) -> NvStatus {
+    fn alloc_null_object<O: Objects>(
+        &mut self,
+        caller: &Caller,
+        request: &mut Alloc,
+        objects: &mut O,
+    ) -> NvStatus {
         let Some(client_slot) = self.client_slot(request.root) else {
             return status::INVALID_OBJECT_HANDLE;
         };
@@ -2730,17 +2741,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         request.new = handle;
-        self.insert_resource_at(
-            slot,
-            Resource::new(
-                request.root,
-                handle,
-                parent.handle,
-                request.class,
-                NULL_OBJECT_INTERNAL_CLASS,
-                false,
-            ),
+        let resource = Resource::new(
+            request.root,
+            handle,
+            parent.handle,
+            request.class,
+            NULL_OBJECT_INTERNAL_CLASS,
+            false,
         );
+        let child = resource.object();
+        self.insert_resource_at(slot, resource);
+        objects.note_null_child(&child);
         status::OK
     }
 

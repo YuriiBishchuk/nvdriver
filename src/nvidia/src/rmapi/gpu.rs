@@ -16217,9 +16217,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
     }
 
+    fn note_null_child(&mut self, child: &ObjectRef) {
+        // A class-0 `NV01_NULL_OBJECT` allocated under a channel is not a `chandesConstruct`
+        // engine descendant, but CUDA still asks `NV906F_CTRL_GET_CLASS_ENGINEID` of it; book
+        // it in the channel table so that control resolves it as class 0 / engine 0 (the null
+        // object's own class and the NV2080 "unknown/SW" engine type, neither invented). Only a
+        // channel parent takes the entry; any other parent stays a plain null object.
+        if self.classes.is_channel(child.client, child.parent) {
+            let _ = self
+                .classes
+                .channels
+                .book_null_child(child.client, child.handle, child.parent);
+        }
+    }
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        // Drop a null placeholder booked by `note_null_child` together with its object; a real
+        // engine object (class != 0) is left to the `Kind::EngineObject` arm below.
+        self.classes
+            .channels
+            .drop_null_child(object.client, object.handle);
         // An event's own registration, and (rmapiFreeResourcePrologue) those on a freed source.
         let mut from = 0;
         while let Some((idx, ev)) = self

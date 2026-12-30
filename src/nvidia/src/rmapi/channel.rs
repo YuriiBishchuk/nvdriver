@@ -4495,6 +4495,49 @@ impl<A: RmAlloc> Table<A> {
         );
     }
 
+    /// Books a class-0 `NV01_NULL_OBJECT` child of a channel so `class_engine_id`
+    /// (`NV906F_CTRL_GET_CLASS_ENGINEID`, 0x906f0101) can resolve it.
+    ///
+    /// Stock answers this control with the child's own external class in `classEngineID` /
+    /// `classID` and its NV2080 engine type in `engineID` (requirements 2.2). A null object's
+    /// external class is `0`, and an object that names no engine carries the NV2080 engine
+    /// type `0` = "unknown/SW" (`gsp_route.rs`), so neither value is invented here: they are
+    /// the child's real class and the null engine type. No runlist or engine-object work is
+    /// done, because the placeholder owns no engine (that is `object_alloc`'s job for
+    /// 0xc3c0/0xc3b5); it only makes `class_engine_id` find the handle under its channel.
+    pub fn book_null_child(&mut self, client: u32, handle: u32, channel: u32) -> NvStatus {
+        if self.object(client, handle).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        let Some(slot) = self.objects.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        self.object_serial += 1;
+        self.objects[slot] = Some(Object {
+            client,
+            handle,
+            channel,
+            class: 0,
+            engine_descriptor: 0,
+            engine: 0,
+            serial: self.object_serial,
+        });
+        status::OK
+    }
+
+    /// Removes a placeholder booked by [`Self::book_null_child`]. Only a class-0 entry is
+    /// taken, so a real engine object (freed through [`Self::object_free`], which carries the
+    /// engine-idle / gr side effects) is never disturbed here.
+    pub fn drop_null_child(&mut self, client: u32, handle: u32) {
+        if let Some(slot) = self.objects.iter_mut().find(|slot| {
+            slot.is_some_and(|object| {
+                object.client == client && object.handle == handle && object.class == 0
+            })
+        }) {
+            let _ = slot.take();
+        }
+    }
+
     /// Encodes a TSG timeslice in microseconds into `(timeout, scale)` for the RAMRL
     /// TSG header (`kfifoChannelGroupSetTimeslice` / `_nv028183rm`).
     fn encode_timeslice(microseconds: u64) -> (u8, u8) {

@@ -24562,6 +24562,162 @@ mod pr10_tests {
         assert!(!node.classes.root_in_use(sid, gpu_id, root, false));
     }
 
+    /// `NV906F_CTRL_GET_CLASS_ENGINEID` (0x906f0101) must resolve a class-0
+    /// `NV01_NULL_OBJECT` allocated under a channel. CUDA allocates such a child beneath
+    /// its channel and then asks the channel for the child's class/engine id; the child is
+    /// not a `chandesConstruct` engine descendant, so it never reached the channel object
+    /// table and the control answered `OBJECT_NOT_FOUND` (0x57) (CTRLDIAG boot capture:
+    /// outer channel 0x5c000017, param0 child 0x5c000019). Stock answers with the child's
+    /// own external class in `classEngineID`/`classID` and the NV2080 "unknown/SW" engine
+    /// type in `engineID` (requirements 2.2); a null object's external class is 0 and an
+    /// object naming no engine carries engine type 0, so neither value is invented.
+    #[test]
+    fn get_class_engine_id_resolves_a_null_child_of_a_channel() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1074u32;
+        let mut gpu = v100(0);
+        gpu.card.gpu_id = gpu_id;
+        gpu.card.pci_info.device_id = 0x15f8;
+        let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        facts.video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1_0fff_ffff,
+        });
+        facts.vram_total_bytes = 0x3_0000_0000;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(16, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        eng.allow_channel_alloc = true;
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0001_ffff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9111, 0x90f1, &mut vas_p),
+            0
+        );
+        let mut userd_p = [0u8; memory::PARAMS];
+        userd_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        userd_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        userd_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4001,
+                memory::CLASS_VIDEO,
+                &mut userd_p,
+            ),
+            0
+        );
+        let mut ch_p = [0u8; crate::rmapi::channel::CHANNEL_PARAMS];
+        ch_p[4..8].copy_from_slice(&0x4001u32.to_le_bytes());
+        ch_p[8..16].copy_from_slice(&0x2_0040_0000u64.to_le_bytes());
+        ch_p[16..20].copy_from_slice(&0x400u32.to_le_bytes());
+        ch_p[0x1c..0x20].copy_from_slice(&0x9111u32.to_le_bytes());
+        ch_p[32..36].copy_from_slice(&0x4001u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x5001,
+                crate::rmapi::channel::CLASS_CHANNEL,
+                &mut ch_p,
+            ),
+            0
+        );
+
+        // The class-0 NV01_NULL_OBJECT CUDA hangs under the channel, naming the child as
+        // the control's param0 (0x5c000019, from the CTRLDIAG capture).
+        let child = 0x5c00_0019u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x5001,
+                child,
+                0,
+                &mut []
+            ),
+            0
+        );
+
+        // NV906F_CTRL_GET_CLASS_ENGINEID against the channel, naming the child.
+        let mut ctrl = [0u8; 16];
+        ctrl[0..4].copy_from_slice(&child.to_le_bytes());
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&cl.to_le_bytes());
+        top[4..8].copy_from_slice(&0x5001u32.to_le_bytes());
+        top[8..12].copy_from_slice(&crate::rmapi::channel::CMD_CLASS_ENGINE_ID.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                &mut ctrl,
+            ),
+            0
+        );
+        assert_eq!(word(&ctrl, 4), 0, "classEngineID");
+        assert_eq!(word(&ctrl, 8), 0, "classID");
+        assert_eq!(word(&ctrl, 12), 0, "engineID");
+
+        // Freeing the child takes the placeholder with it, so the control reverts to
+        // OBJECT_NOT_FOUND (the child is gone, not merely unresolvable).
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&0x5001u32.to_le_bytes());
+        free_top[8..12].copy_from_slice(&child.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        ctrl[0..4].copy_from_slice(&child.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                &mut ctrl,
+            ),
+            status::OBJECT_NOT_FOUND.0
+        );
+    }
+
     /// P0-3: Maxwell (MMU v1, GM107) keeps `native_default_root == false` and its explicit
     /// `GPU_NEW` space still refuses a `0x57` map (OBJECT_NOT_FOUND), matching stock's refusal
     /// of the `0x56` graphics channel on that chip (@h4rm0n1c GM107 offline run).
