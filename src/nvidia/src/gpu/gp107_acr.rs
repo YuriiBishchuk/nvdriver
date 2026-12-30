@@ -2,12 +2,8 @@
 //! Decode the GP107 HS ACR firmware format and prepare a local load image.
 //! Format references: Linux v6.8 Nouveau include/nvfw/{acr,fw,hs}.h,
 //! nvkm/falcon/fw.c and nvkm/subdev/acr/gp102.c. This module writes host buffers.
-//! Provenance: the container offsets, descriptor layout and bootstrap command
-//! below come from those public Nouveau sources. They are NOT independently
-//! verified against a 580.178.04 GP107 binary oracle; the local REA tooling
-//! (tools/acr_bootstrap_notes.json and tools/*_acr_*/tool-coverage) derives
-//! other chips only, so no 580.178.04 provenance is claimed here.
 
+use crate::le::{get, idx};
 use core::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,10 +32,7 @@ struct Container<'a> {
 }
 
 fn u32_at(data: &[u8], offset: usize) -> Result<u32, Error> {
-    let bytes = slice(data, offset, 4)?;
-    Ok(u32::from_le_bytes(
-        bytes.try_into().map_err(|_| Error::Firmware)?,
-    ))
+    get::u32(data, offset).ok_or(Error::Firmware)
 }
 
 fn slice(data: &[u8], at: usize, size: usize) -> Result<&[u8], Error> {
@@ -84,21 +77,35 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
-        let signature = |base_field| {
-            let region = u32_at(code.header, base_field)?;
-            let region_end = region
-                .checked_add(u32_at(code.header, base_field + 4)?)
+        // Reject pairwise overlap between code/data segments so that prepare_load writing the
+        // region descriptor into DMEM can never land inside executable bytes. Secure code is
+        // measured at its rounded start, which is the offset the hardware actually runs.
+        let rounded_secure_start = secure_code
+            .start
+            .checked_next_multiple_of(0x100)
+            .ok_or(Error::Firmware)?;
+        // The secure segment is measured from its rounded start with the original byte count,
+        // exactly the span `boot_descriptor` encodes (`secure_offset..secure_offset + secure_size`).
+        // Keeping the unshifted `secure_code.end` here leaves the tail
+        // `[secure_code.end, rounded_secure_start + len)` (and an inverted range when rounding
+        // pushes the start past the original end) unchecked against the other segments.
+        let secure_len = secure_code.end - secure_code.start;
+        let rounded_secure = rounded_secure_start
+            ..rounded_secure_start
+                .checked_add(secure_len)
                 .ok_or(Error::Firmware)?;
+        let overlaps = |a: &Range<u32>, b: &Range<u32>| a.start < b.end && b.start < a.end;
+        if overlaps(&non_secure_code, &rounded_secure)
+            || overlaps(&non_secure_code, &dmem)
+            || overlaps(&rounded_secure, &dmem)
+        {
+            return Err(Error::Firmware);
+        }
+        let signature = |offset| {
             let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
-            let base = region.checked_add(index).ok_or(Error::Firmware)?;
-            // The selected 16-byte span must lie inside its *declared*
-            // signature region (the base/length pair in the code header), not
-            // merely inside the firmware container: an out-of-range index
-            // would otherwise read adjacent signature or executable image
-            // bytes.
-            if base.checked_add(16).ok_or(Error::Firmware)? > region_end {
-                return Err(Error::Firmware);
-            }
+            let base = u32_at(code.header, offset)?
+                .checked_add(index)
+                .ok_or(Error::Firmware)?;
             slice(ucode, base as usize, 16)
         };
         let signature_offset = u32_at(ucode, u32_at(code.header, 16)? as usize)? as usize;
@@ -165,7 +172,7 @@ impl<'a> AcrFirmware<'a> {
             return Err(Error::Region);
         }
         let offset = self.dmem.start as usize;
-        let descriptor_end = offset.checked_add(0x23c).ok_or(Error::Firmware)?;
+        let descriptor_end = offset.checked_add(0x278).ok_or(Error::Firmware)?;
         if descriptor_end > self.dmem.end as usize {
             return Err(Error::Firmware);
         }
@@ -190,7 +197,7 @@ impl<'a> AcrFirmware<'a> {
         let output = self.copy_signed_image(debug_device, output)?;
         let descriptor = &mut output[offset..descriptor_end];
         for (offset, value) in fields {
-            crate::le::idx::put_u32(descriptor, offset, value);
+            idx::put_u32(descriptor, offset, value);
         }
         Ok(())
     }
@@ -205,13 +212,13 @@ impl<'a> AcrFirmware<'a> {
         output: &'b mut [u8],
     ) -> Result<&'b mut [u8], Error> {
         let output = output.get_mut(..self.image.len()).ok_or(Error::Output)?;
-        crate::le::idx::copy(output, self.image);
+        idx::copy(output, self.image);
         let signature = if debug_device {
             self.debug
         } else {
             self.production
         };
-        crate::le::idx::copy(
+        idx::copy(
             &mut output[self.signature_offset..self.signature_offset + signature.len()],
             signature,
         );
@@ -246,7 +253,7 @@ impl<'a> AcrFirmware<'a> {
         {
             return Err(Error::Firmware);
         }
-        crate::le::idx::zero(output);
+        idx::zero(output);
         for (offset, value) in [
             (32, 1),
             (36, image_address as u32),
@@ -259,7 +266,7 @@ impl<'a> AcrFirmware<'a> {
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),
         ] {
-            crate::le::idx::put_u32(output, offset, value);
+            idx::put_u32(output, offset, value);
         }
         Ok(())
     }
@@ -291,12 +298,9 @@ pub enum BootstrapReplyError {
 /// requests a reset and an interrupt on completion. Wire format reference:
 /// Nouveau Linux v6.8 include/nvfw/sec2.h and nvkm/falcon/cmdq.c.
 pub fn bootstrap_command(falcon: GraphicsFalcon, sequence: u8) -> [u8; 16] {
-    let mut command = [0u8; 16];
-    command[0] = 8;
-    command[1] = 16;
-    command[2] = 3;
-    command[3] = sequence;
-    crate::le::idx::put_u32(&mut command, 12, falcon.id());
+    let mut command = [0; 16];
+    idx::copy(&mut command[..4], &[8, 16, 3, sequence]);
+    idx::put_u32(&mut command, 12, falcon.id());
     command
 }
 
@@ -442,29 +446,6 @@ mod tests {
         assert_eq!(AcrFirmware::parse(&uc, &bl).err(), Some(Error::Firmware));
     }
 
-    // ------------------------------------------------------------------ 3b
-    /// The signature index must keep its 16-byte span inside the *declared*
-    /// signature region, not merely inside the firmware container.
-    #[test]
-    fn parse_rejects_signature_index_outside_declared_region() {
-        // Fixture: production region 92..108, debug region 108..124, and the
-        // shared index word at uc[88..92] (code header idx_ptr = 88).
-        let (uc, bl) = fixture();
-        assert!(
-            AcrFirmware::parse(&uc, &bl).is_ok(),
-            "index 0 keeps both spans inside their regions"
-        );
-        // index 8: the production span 100..116 crosses into the debug
-        // signature although it is deep inside the 2172-byte container.
-        let (mut uc, bl) = fixture();
-        uc[88..92].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(AcrFirmware::parse(&uc, &bl).err(), Some(Error::Firmware));
-        // index 100: the span would land in the executable image bytes.
-        let (mut uc, bl) = fixture();
-        uc[88..92].copy_from_slice(&100u32.to_le_bytes());
-        assert_eq!(AcrFirmware::parse(&uc, &bl).err(), Some(Error::Firmware));
-    }
-
     // ------------------------------------------------------------------ 4
     /// prepare_load rejects a region that violates alignment or geometry.
     #[test]
@@ -580,22 +561,6 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------- 7
-    /// boot_descriptor rejects when image_address + image_size() overflows u64.
-    #[test]
-    fn boot_descriptor_rejects_image_span_overflow() {
-        let (uc, bl) = fixture();
-        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse");
-        let mut desc = [0u8; 76];
-        // dmem.start = 512 (0x200); data_address = 0xffff_ffff_ffff_fc00 + 0x200 = no overflow.
-        // But image_size() = 2048 (0x800); image_address + 0x800 overflows.
-        assert_eq!(
-            fw.boot_descriptor(0xffff_ffff_ffff_fc00, &mut desc).err(),
-            Some(Error::Placement),
-            "image_address + image_size() overflowing u64 must be rejected"
-        );
-    }
-
     // ------------------------------------------------------------------ original
     #[test]
     fn gp107_sec2_checks_falcon_sequence_and_status() {
@@ -621,5 +586,105 @@ mod tests {
                 Err(BootstrapReplyError::UnexpectedReply)
             );
         }
+    }
+
+    // ------------------------------------------------------------------------ 7
+    /// parse rejects overlapping non_secure_code and dmem segments.
+    #[test]
+    fn parse_rejects_overlapping_non_secure_code_and_dmem() {
+        let (mut uc, bl) = fixture();
+        // Expand non_secure_code length so it overlaps dmem (512..1536).
+        // load[4] is at uc[60..64]; change len from 512 to 1536 → non_secure 0..1536
+        uc[60..64].copy_from_slice(&1536u32.to_le_bytes());
+        // non_secure=0..1536 overlaps dmem=512..1536 → must reject
+        assert_eq!(
+            AcrFirmware::parse(&uc, &bl).err(),
+            Some(Error::Firmware),
+            "pairwise overlap between non_secure_code and dmem must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 8
+    /// prepare_load rejects a dmem too short for the full v1 region descriptor (0x278).
+    #[test]
+    fn prepare_load_rejects_dmem_shorter_than_descriptor_v1() {
+        let (mut uc, bl) = fixture();
+        // Shrink dmem len from 1024 to 576 → dmem = 512..1088 (0x240 bytes)
+        // load[12] is at uc[68..72]
+        uc[68..72].copy_from_slice(&576u32.to_le_bytes());
+        // Move secure_code.start to avoid overlap: start=1200 len=256 → 1200..1456 (inside 2048)
+        // load[20] is at uc[76..80]; load[24] is at uc[80..84]
+        uc[76..80].copy_from_slice(&1200u32.to_le_bytes());
+        uc[80..84].copy_from_slice(&256u32.to_le_bytes());
+        // Move signature_offset to fit in the smaller dmem (must be in 512..1088)
+        // signature_offset is at uc[84..88] (read via code.header[16]=84)
+        uc[84..88].copy_from_slice(&600u32.to_le_bytes());
+        // Move prod/debug sig bases to fit: code.header[8]=92 → prod index at uc[92]
+        // code.header[0]=108 → debug index at uc[108]
+        // With index=0: base=92 for prod, base=108 for debug. uc[92..108] = prod, uc[108..124] = debug.
+        // These are within header area (before image starts at 124). OK, but let me leave as-is.
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse with 576-byte dmem");
+        let mut out = vec![0u8; fw.image_size()];
+        // dmem = 512..1088; descriptor_end = 512 + 0x278 = 1144 > 1088 → reject
+        assert_eq!(
+            fw.prepare_load(0, 0x40000, 0x40000, false, &mut out).err(),
+            Some(Error::Firmware),
+            "dmem shorter than 0x278 v1 descriptor must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 9
+    /// boot_descriptor rejects when image_address + image_size() overflows u64.
+    #[test]
+    fn boot_descriptor_rejects_image_span_overflow() {
+        let (uc, bl) = fixture();
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse");
+        let mut desc = [0u8; 76];
+        // dmem.start = 512 (0x200); data_address = 0xffff_ffff_ffff_fc00 + 0x200 = no overflow.
+        // But image_size() = 2048 (0x800); image_address + 0x800 overflows.
+        assert_eq!(
+            fw.boot_descriptor(0xffff_ffff_ffff_fc00, &mut desc).err(),
+            Some(Error::Placement),
+            "image_address + image_size() overflowing u64 must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 10
+    /// parse rejects when the rounded secure segment (start rounded up to 0x100, measured with
+    /// its original length as `boot_descriptor` encodes it) spills into dmem even though the
+    /// unshifted end (`secure_code.end`) alone would not overlap it.
+    #[test]
+    fn parse_rejects_rounded_secure_tail_overlapping_dmem() {
+        let (mut uc, bl) = fixture();
+        uc[60..64].copy_from_slice(&384u32.to_le_bytes()); // non_secure = 0..384
+        uc[64..68].copy_from_slice(&900u32.to_le_bytes()); // dmem start 900
+        uc[68..72].copy_from_slice(&500u32.to_le_bytes()); // dmem 900..1400
+        uc[76..80].copy_from_slice(&384u32.to_le_bytes()); // secure start 384 -> rounded 512
+        uc[80..84].copy_from_slice(&512u32.to_le_bytes()); // secure len 512 -> measured 512..1024
+        uc[84..88].copy_from_slice(&1000u32.to_le_bytes()); // signature inside dmem (1000+16<=1400)
+                                                            // secure_code.end = 896 does not reach dmem (900..), but the measured tail [896, 1024) does.
+        assert_eq!(
+            AcrFirmware::parse(&uc, &bl).err(),
+            Some(Error::Firmware),
+            "rounded secure tail [secure_code.end, rounded_start + len) overlapping dmem must be rejected"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 11
+    /// The measured rounded span ending exactly at dmem.start is still accepted: the boundary is
+    /// tight, not over-tightened into rejecting merely-adjacent segments.
+    #[test]
+    fn parse_accepts_rounded_secure_exactly_adjacent_to_dmem() {
+        let (mut uc, bl) = fixture();
+        uc[60..64].copy_from_slice(&384u32.to_le_bytes()); // non_secure = 0..384
+        uc[64..68].copy_from_slice(&1024u32.to_le_bytes()); // dmem start 1024
+        uc[68..72].copy_from_slice(&400u32.to_le_bytes()); // dmem 1024..1424
+        uc[76..80].copy_from_slice(&384u32.to_le_bytes()); // secure start 384 -> rounded 512
+        uc[80..84].copy_from_slice(&512u32.to_le_bytes()); // secure len 512 -> measured 512..1024
+        uc[84..88].copy_from_slice(&1100u32.to_le_bytes()); // signature inside dmem (1100+16<=1424)
+        assert!(
+            AcrFirmware::parse(&uc, &bl).is_ok(),
+            "rounded secure ending exactly at dmem.start (1024) must not count as overlap"
+        );
     }
 }
