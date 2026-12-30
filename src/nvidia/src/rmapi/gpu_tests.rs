@@ -4686,7 +4686,7 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
     use super::ctrl_ext3::{CMD_CE_2A02, CMD_GPU_0123};
 
     const BOOT0: u32 = 0x1370_00a1;
-    const GP107M: u32 = 0x1c8c_10de;
+    const GP107M: u32 = 0x1c82_10de;
     const FUSE: DisplayFuse = DisplayFuse { jtag: 0, fuse: 1 };
     const LIST: u64 = 0x7000_0000;
     /// The nine IDs of the captured boards; `0x9..=0xc` are the four copy engines.

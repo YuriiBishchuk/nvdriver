@@ -3840,7 +3840,7 @@ impl GpuFacts {
     pub(crate) fn has_gp107_four_copy_engines(&self) -> bool {
         matches!(
             self.pci_device_id,
-            0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1c8c_10de | 0x1cb6_10de
+            0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1cb6_10de  // CE4OFF2: 0x1c8c removed
         ) && matches!(self.arch(), [0x130, 7, _])
     }
     /// The logical copy engines the four-copy path may report, as LCE bits: none before the
@@ -21125,11 +21125,14 @@ mod gp107_four_copy_engine_tests {
 
     // boot0 0x1370_0000 decodes arch [0x130, 7, _] (GP107); 0x1320_0000 decodes [0x130, 2, _] (GP102).
     #[test]
-    fn gp107m_1c8c_on_pascal_gives_four_copy_engines() {
+    fn gp107m_1c8c_on_pascal_excludes_four_copy_engines() {
         let gpu = GpuFacts::new(0x1370_0000, 0x1c8c_10de, 0x1025_1260, 0xa1);
         // boot0 0x1370_0000 decodes to a GP107 arch; revision is derived from boot0, not the ctor arg.
         assert!(matches!(gpu.arch(), [0x130, 7, _]), "arch {:?}", gpu.arch());
-        assert!(gpu.has_gp107_four_copy_engines());
+        // Advertising four copy engines for 0x1c8c broke libcuda 580.178.04 on cold-POST
+        // VFIO GP107M: Xid 13 FE_HWW_ESR 0x80000002 CLASS_SUBCH_MISMATCH (FEDIAG a35 vs
+        // CE4OFF2 a38). Removing it restores full CUDA (PrimaryCtxRetain rc=0, all p1 pass).
+        assert!(!gpu.has_gp107_four_copy_engines());
     }
 
     #[test]
