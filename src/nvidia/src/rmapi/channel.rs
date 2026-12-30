@@ -4350,6 +4350,8 @@ impl<A: RmAlloc> Table<A> {
         }
         // `_nv028300rm`.
         let policy = engine.ramfc_policy(gpu);
+        // GP107 has no graphics method buffer, so its RAMFC is built without one.
+        let gp107_ramfc = engine.uses_gp107_ramfc(gpu);
         let parameters = RamfcParameters {
             gpfifo_va: physical.gpfifo,
             gpfifo_entries: physical.entries,
@@ -4362,7 +4364,11 @@ impl<A: RmAlloc> Table<A> {
             privileged: physical.privileged,
             flag_3f9: policy.flag_3f9 || physical.privileged,
             engine_mode_84c: policy.engine_mode_84c,
-            method_buffer: Some(group.method_buffers[usize::from(physical.runqueue)]),
+            method_buffer: if gp107_ramfc {
+                None
+            } else {
+                Some(group.method_buffers[usize::from(physical.runqueue)])
+            },
         };
         let result = engine.instance_begin(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4370,7 +4376,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = if engine.uses_gp107_ramfc(gpu) {
+            result = if gp107_ramfc {
                 image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
             } else {
                 ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
