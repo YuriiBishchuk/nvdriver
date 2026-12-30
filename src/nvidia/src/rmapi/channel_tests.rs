@@ -99,6 +99,7 @@ pub(super) struct RecordingEngine {
     /// Result of `native_space_pdb` for a native explicit VA space (None: not supported).
     pub native_pdb: Option<u64>,
     pascal_pool: Option<u64>,
+    gp107_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
@@ -153,6 +154,7 @@ impl Default for RecordingEngine {
             no_replayable_faults: false,
             native_pdb: None,
             pascal_pool: None,
+            gp107_ramfc: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
@@ -212,6 +214,9 @@ impl Engine for RecordingEngine {
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
+    }
+    fn uses_gp107_ramfc(&self, _: u32) -> bool {
+        self.gp107_ramfc
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -6276,6 +6281,62 @@ fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
     group_refuses_one_channel_more_than(63, gp100, channel::CLASS_CHANNEL_PASCAL);
+}
+
+#[test]
+fn gp107_client_ramfc_matches_nvidia() {
+    for admin in [false, true] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.who.admin = admin;
+        world.engine.gp107_ramfc = true;
+        world.engine.pascal_pool = Some(0xfee0_0000);
+        world.populate(world.client);
+        world.compute_group(TSG, SHARE);
+        let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        params.gpfifo = 0x2_0020_0000;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        let instance = channel.instance.address;
+        let observed = [
+            (0x10, 0xface),
+            (0x30, 0x7fff_f902),
+            (0x48, 0x0020_0000),
+            (0x4c, 0x000a_0002),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x9c, 0x100),
+            (0xac, 0),
+            (0xe4, if admin { 0x20 } else { 0 }),
+            (0xe8, channel.id),
+            (0xf4, if admin { 0x100 } else { 0 }),
+            (0xf8, 0x1000_3080),
+        ];
+        for (offset, expected) in observed {
+            assert_eq!(
+                world.engine.word(instance, offset).unwrap_or(0),
+                expected,
+                "RAMFC word {offset:#x}, admin={admin}"
+            );
+        }
+        assert_eq!(world.engine.word(instance, 0x218), None);
+        assert_eq!(world.engine.word(instance, 0x220), None);
+        assert_eq!(world.engine.word(instance, 0x224), None);
+    }
 }
 
 #[test]
