@@ -11615,8 +11615,9 @@ impl LiveEngine {
             let pages = main_sz.div_ceil(mmu_v2::PAGE_4K);
             self.last_map_unconfirmed = false;
             self.last_map_touched_ptes = false;
+            let root = self.tlb_root(pde3);
             let st = self.map_ptes_in_pdb(
-                pde3,
+                root,
                 &[(ctx_va, pages)],
                 pages as usize,
                 false,
@@ -17172,7 +17173,7 @@ impl Engine for LiveEngine {
             }
             self.last_map_unconfirmed = false;
             self.last_map_touched_ptes = false;
-            let st = self.map_ptes_in_pdb(pde3, &[(ctx_va, pages)], pages as usize, false, |_, page| {
+            let st = self.map_ptes_in_pdb(UvmPageDirectoryRoot { phys: pde3, vidmem: true }, &[(ctx_va, pages)], pages as usize, false, |_, page| {
                 mmu_v2::make_pte_4k(
                     ctx_vram + page * mmu_v2::PAGE_4K,
                     true,
@@ -32263,7 +32264,7 @@ mod tests {
             nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
         // Runlist 0 disabled and preempted at once: this test is about the page-table cleanup the
         // channel stop runs, not about preemption.
-        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2638, 0)]);
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
         eng.vram_floor = floor;
         eng.vram_cursor = cursor;
         eng.vram_cursor_init = cursor;
